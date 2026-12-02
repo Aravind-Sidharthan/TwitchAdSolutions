@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (video-swap-new)
 // @namespace    https://github.com/Aravind-Sidharthan/TwitchAdSolutions
-// @version      1.103
+// @version      1.103.1
 // @updateURL    https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js
 // @downloadURL  https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js
 // @description  Multiple solutions for blocking Twitch ads (video-swap-new)
-// @author       pixeltris (original), ryanbr (fork)
+// @author       pixeltris (original), ryanbr (fork), Aravind-Sidharthan (fork)
 // @match        *://*.twitch.tv/*
 // @run-at       document-start
 // @grant        none
@@ -1521,7 +1521,11 @@
                     // form Twitch does not currently use, so this is documented, not handled.
                     if (OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE && init && typeof init.body === 'string' && init.body.includes('PlaybackAccessToken')) {
                         let replacedPlayerType = '';
-                        const newBody = JSON.parse(init.body);
+                        // A body that is not JSON is passed through untouched. JSON.parse threw
+                        // out of this hook, which failed Twitch's own token request instead
+                        // (strip guarded its copy of this rewrite in 1.13).
+                        let newBody = null;
+                        try { newBody = JSON.parse(init.body); } catch {}
                         if (Array.isArray(newBody)) {
                             for (let i = 0; i < newBody.length; i++) {
                                 if (newBody[i]?.variables?.playerType && newBody[i]?.variables?.playerType !== OPT_FORCE_ACCESS_TOKEN_PLAYER_TYPE) {

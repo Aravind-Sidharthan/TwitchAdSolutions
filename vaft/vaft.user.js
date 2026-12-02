@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Aravind-Sidharthan/TwitchAdSolutions
-// @version      68.5.59
+// @version      68.5.59.1
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -4245,7 +4245,11 @@
                     // form Twitch does not currently use, so this is documented, not handled.
                     if (ForceAccessTokenPlayerType && init && typeof init.body === 'string' && init.body.includes('PlaybackAccessToken')) {
                         let replacedPlayerType = '';
-                        const newBody = JSON.parse(init.body);
+                        // A body that is not JSON is passed through untouched. JSON.parse threw
+                        // out of this hook, which failed Twitch's own token request instead
+                        // (strip guarded its copy of this rewrite in 1.13).
+                        let newBody = null;
+                        try { newBody = JSON.parse(init.body); } catch {}
                         if (Array.isArray(newBody)) {
                             for (let i = 0; i < newBody.length; i++) {
                                 if (newBody[i]?.variables?.playerType && newBody[i]?.variables?.playerType !== ForceAccessTokenPlayerType) {

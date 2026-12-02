@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (strip) - BAD, DON'T USE THIS
 // @namespace    https://github.com/Aravind-Sidharthan/TwitchAdSolutions
-// @version      1.13
+// @version      1.13.1
 // @description  Multiple solutions for blocking Twitch ads (strip)
 // @updateURL    https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/strip/strip.user.js
 // @downloadURL  https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/strip/strip.user.js
-// @author       pixeltris (original), ryanbr (fork)
+// @author       pixeltris (original), ryanbr (fork), Aravind-Sidharthan (fork)
 // @match        *://*.twitch.tv/*
 // @run-at       document-start
 // @inject-into  page
@@ -606,6 +606,13 @@
             console.log('localStorageHooks failed ' + err)
             localStorageHookFailed = true;
         }
+    }
+    // Post to the active worker. window.allSegmentsAreAdSegments() below called this, but strip
+    // never declared it, so that console toggle threw a ReferenceError. Same text as vaft's.
+    function postTwitchWorkerMessage(key, value) {
+        twitchWorkers.forEach((worker) => {
+            worker.postMessage({key: key, value: value});
+        });
     }
     window.reloadTwitchPlayer = reloadTwitchPlayer;
     window.allSegmentsAreAdSegments = () => {

@@ -844,6 +844,29 @@ function fetchHook(file) {
         assert.strictEqual(JSON.parse(init.body).variables.playerType, 'popout');
     });
 
+    // 7b. The batched form: an array body is rewritten per entry.
+    check(file + ': still rewrites playerType in a batched PlaybackAccessToken body', () => {
+        const t = build();
+        const init = { headers: {}, body: JSON.stringify([{ operationName: 'Other' },
+            { operationName: 'PlaybackAccessToken', variables: { playerType: 'site' } }]) };
+        t.hook(GQL, init);
+        assert.strictEqual(JSON.parse(init.body)[1].variables.playerType, 'popout');
+    });
+
+    // 7c. A PlaybackAccessToken body that is not JSON goes out untouched. JSON.parse threw out of
+    //     the hook, so the page's own token request failed and the stream could not load. strip
+    //     guarded its copy of this rewrite in 1.13; vaft and video-swap-new followed in the fork's
+    //     68.5.59.1 and 1.103.1.
+    check(file + ': a non-JSON PlaybackAccessToken body is passed through, not thrown', () => {
+        const t = build();
+        const body = 'PlaybackAccessToken {not json';
+        const init = { headers: {}, body: body };
+        let ret;
+        assert.doesNotThrow(() => { ret = t.hook(GQL, init); });
+        assert.strictEqual(init.body, body, 'the body was changed');
+        assert.ok(ret && typeof ret.then === 'function', 'the request never reached the real fetch');
+    });
+
     // 8. A URL object is normalised too, so the CSAI tally sees it.
     if (hasCsai) { check(file + ': handles a CSAI request given as a URL object', () => {
         const t = build();
@@ -3944,6 +3967,42 @@ function stripFetchHook() {
     });
 }
 
+// strip's console toggle. window.allSegmentsAreAdSegments() called postTwitchWorkerMessage, which
+// strip never declared, so the toggle threw a ReferenceError instead of reaching the worker (fork
+// fix, strip 1.13.1). This runs the shipped helper and the shipped window binding against stub
+// workers, and checks that the worker's inbox still handles the key.
+function stripWorkerToggle() {
+    console.log('--- strip: the AllSegmentsAreAdSegments console toggle reaches the worker ---');
+    const FILE = 'strip/strip.user.js';
+    check('strip: window.allSegmentsAreAdSegments() posts the toggle to every worker', () => {
+        const src = read(FILE);
+        const START = '    window.allSegmentsAreAdSegments = () => {';
+        const END = '\n    };';
+        const a = src.indexOf(START);
+        const b = src.indexOf(END, a);
+        assert.ok(a > 0 && b > a, 'toggle anchors found');
+        const posted = [];
+        const workers = [{ postMessage: (m) => posted.push(m) }, { postMessage: (m) => posted.push(m) }];
+        const win = {};
+        new Function('window', 'twitchWorkers',
+            extractFunction(FILE, 'postTwitchWorkerMessage') + '\n' + src.slice(a, b + END.length))(win, workers);
+        win.allSegmentsAreAdSegments();
+        assert.deepStrictEqual(posted.map((m) => m.key), ['AllSegmentsAreAdSegments', 'AllSegmentsAreAdSegments']);
+    });
+    check('strip: the worker inbox still handles AllSegmentsAreAdSegments', () => {
+        assert.ok(read(FILE).includes("if (e.data.key == 'AllSegmentsAreAdSegments') {"));
+    });
+    // The same gap cannot open in another script: whoever calls the helper declares it.
+    check('every script that calls postTwitchWorkerMessage declares it', () => {
+        for (const f of VAFT.concat(VSN, [FILE])) {
+            const src = read(f);
+            const calls = (src.match(/[^\w.$]postTwitchWorkerMessage\(/g) || []).length;
+            assert.ok(calls === 0 || src.includes('    function postTwitchWorkerMessage('),
+                f + ' calls postTwitchWorkerMessage but never declares it');
+        }
+    });
+}
+
 // twitch-brave-fix 1.3.3: which requests the Brave helper intercepts is decided by exact host +
 // path, and the userscript's GM retry names the request's own Host. Until then 'gql.twitch.tv/gql'
 // anywhere in the URL matched (a query string, a look-alike host), and every retry sent
@@ -5156,6 +5215,7 @@ asyncChecks.then(() => {
     liveMarkerBreakEnd();
     workerInjectionQuoting();
     stripFetchHook();
+    stripWorkerToggle();
     braveFixMatching();
     driftGuard();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
