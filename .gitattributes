@@ -1,0 +1,4 @@
+# Check out with LF everywhere, including on Windows with core.autocrlf=true. The tests slice
+# functions out of the scripts at LF line boundaries, and uBlock Origin ends a resource at the
+# first blank line, so a working copy should match the LF files GitHub serves.
+* text=auto eol=lf
