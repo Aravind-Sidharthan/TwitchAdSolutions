@@ -1,6 +1,14 @@
 # TwitchAdSolutions
 
-Fork of pixeltris/TwitchAdSolutions (archived). Remote `origin` = pixeltris, remote `master` = ryanbr.
+Fork of ryanbr/TwitchAdSolutions, which forked pixeltris/TwitchAdSolutions (archived). Remotes: `origin` = Aravind-Sidharthan/TwitchAdSolutions (this fork), `ryanbr` = ryanbr/TwitchAdSolutions (the fork this one tracks; fetched without tags), `upstream` = pixeltris (archived).
+
+## This Fork
+
+**Versions.** A fork release is ryanbr's `@version` plus a fourth number for the fork's own changes: vaft `68.5.59.1`, vaft testing `715.0.16.1`, video-swap-new `1.103.1`, strip `1.13.1`. Userscript managers compare segment by segment, so `68.5.59.1` > `68.5.59` and ryanbr's next `68.5.60` > both. `ourTwitchAdSolutionsVersion` stays equal to ryanbr's: every script compares that one number across copies, so keeping it equal keeps the duplicate-copy guard behaving as upstream's does, and ryanbr's bumps of it merge cleanly. The "bump both together" rule under Versions below is therefore ryanbr's; a fork-only change bumps the fourth number alone. The release workflow tags `v` + vaft's `@version`, and publishes the newest `## ` section of `CHANGELOG.md`, so a fork release's section goes on top.
+
+**Syncing with ryanbr.** Merge `ryanbr/master`. Each ryanbr release conflicts in the userscript headers, where the fork changed `@namespace`, `@updateURL`, `@downloadURL` and (video-swap-new, strip) `@author` next to `@version`. Resolve that hunk by hand: ryanbr's `@version` with the fork's fourth number appended if fork changes remain in that file, and the fork's URLs. **Never `git checkout --theirs` a whole script**: that also discards the fork's fixes in the body. Keep both sections where `CHANGELOG.md` conflicts at the top. Fork-only changes in the script bodies so far: the guarded `PlaybackAccessToken` body parse (7 files) and strip's `postTwitchWorkerMessage`.
+
+**Line endings.** `.gitattributes` forces LF. Without it, a Windows checkout with `core.autocrlf=true` gets CRLF, and `tests/test-shipped.js` fails every extraction from the uBlock files and then crashes, because `extract.js` cuts functions at LF line boundaries. One test still fails on Windows by design: "a fixture bigger than the pipe buffer survives a pipeline" runs `2>/dev/null | cat` through `cmd.exe`. It passes on CI.
 
 ## Worker Blob Serialization (CRITICAL)
 

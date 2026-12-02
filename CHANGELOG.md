@@ -1,3 +1,26 @@
+## v68.5.59.1 (2026-12-03) — first release of this fork
+
+Versions: vaft 68.5.59.1 (internal 145), vaft testing 715.0.16.1 (731); video-swap-new 1.103.1 (71), video-swap-new uBlock testing 636; strip 1.13.1 (30); twitch-brave-fix 1.3.3. Built on [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) at `a6ee66a`. Fork releases add a fourth number to ryanbr's version and keep the internal version equal to ryanbr's.
+
+### From ryanbr, not yet in a ryanbr release
+- **vaft 68.5.59 — opt-in `twitchAdSolutions_liveMarkerBreakEnd`**: ends a break shortly after Twitch marks the playlist live again, instead of waiting for the leftover ad markers to age out. Off by default.
+- **vaft 68.5.58** — a break served from a backup is no longer logged as "CSAI-only".
+
+Both are described in full under Unreleased in [CHANGELOG.md](https://github.com/Aravind-Sidharthan/TwitchAdSolutions/blob/master/CHANGELOG.md).
+
+### Fixed
+- **vaft 68.5.59.1 / video-swap-new 1.103.1 — a `PlaybackAccessToken` body that is not JSON no longer breaks Twitch's token request.** The window fetch hook rewrites the player type in Twitch's `PlaybackAccessToken` request and parsed the body with an unguarded `JSON.parse`. A body that did not parse threw out of the hook, so the page's own token request failed and the stream could not load. strip guarded its copy of this rewrite in 1.13; the seven vaft and video-swap-new files (release, uBlock and testing) had not. Such a body is now passed through untouched. Twitch's bodies are JSON today, so nothing changes for current traffic.
+
+  Tested in all seven files by driving the shipped fetch hook with a non-JSON body, plus the batched (array) body form, which had no test. Mutation-checked: restoring the unguarded parse in a file fails that file's test, and dropping the batched rewrite fails its test.
+
+- **strip 1.13.1 — `window.allSegmentsAreAdSegments()` reaches the worker.** The console toggle called `postTwitchWorkerMessage`, which strip never declared, so it threw a `ReferenceError`. strip now declares the same helper vaft uses. Tested by running the shipped helper and toggle against stub workers; another test fails any script that calls the helper without declaring it. Both fail with the helper removed.
+
+### Changed
+- **Install and update URLs point at this fork.** `@namespace`, `@updateURL` and `@downloadURL` in the five userscripts, the README and full-list install links, the bug report template, and the release workflow's permalink rewrite. Because the namespace differs, a userscript manager treats these scripts as separate from ryanbr's, so remove ryanbr's copy when switching. video-swap-new and strip also credit the fork in `@author`.
+- **README: every setting vaft reads is documented**, with which scripts read it, and a one-line reset of all of them. It also corrects the `pinBackupPlayerType` default: the README said `false`, but vaft's is `true` (video-swap-new's is `false`). A new note explains that Chrome no longer runs uBlock Origin, so Chrome users need the userscript.
+- **issues.md** sends new reports to this fork's issues and no longer links to a 2023 pixeltris commit for the buffering settings.
+- **`.gitattributes` checks every file out with LF.** On Windows with `core.autocrlf=true`, the scripts were checked out with CRLF. `tests/test-shipped.js` slices functions out at LF boundaries, so it failed on the uBlock files and then crashed. CI was unaffected, since it checks out on Linux.
+
 ## Unreleased
 
 ### Added

@@ -1,10 +1,10 @@
-Originally forked from [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) (archived).
+This fork builds on [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions), the maintained continuation of [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) (archived). It follows ryanbr's scripts and adds its own fixes on top, listed in [CHANGELOG.md](CHANGELOG.md). Fork releases add a fourth number to ryanbr's version, e.g. vaft `68.5.59.1`. Install from the links below to get this fork's updates, and report problems in this repository's issues.
 
 # TwitchAdSolutions
 
 This repo aims to provide multiple solutions for blocking Twitch ads.
 
-**Don't combine Twitch specific ad blockers.**
+**Don't combine Twitch specific ad blockers.** That includes two copies of the same script: your userscript manager treats this fork's scripts and ryanbr's as different scripts, so remove the old one when you switch.
 
 ## Recommendations
 
@@ -37,6 +37,8 @@ Alternatively:
 
 ## Applying a script (uBlock Origin)
 
+*uBlock Origin needs Manifest V2. Chrome no longer runs it, and uBlock Origin Lite has no `userResourcesLocation` setting, so on Chrome (and other browsers that have dropped Manifest V2) use the userscript instead. Firefox is unaffected.*
+
 - Navigate to the uBlock Origin Dashboard (the extension options)
 - Under the `My filters` tab add `twitch.tv##+js(twitch-videoad)`.
 - Under the `Settings` tab, enable `I am an advanced user`, then click the cog that appears. Modify the value of `userResourcesLocation` from `unset` to the full url of the solution you wish to use (if a url is already in use, add a space after the existing url). e.g. `userResourcesLocation https://raw.githubusercontent.com/Aravind-Sidharthan/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js` 
@@ -62,14 +64,14 @@ Userscript managers:
 
 ## Configuration
 
-The scripts support runtime configuration via `localStorage`. Set values in the browser console and refresh the page.
+The scripts read their settings from `localStorage` when the page loads. Set a value in the browser console on twitch.tv, then refresh the page. Values are strings, and a setting that is not set uses its default. vaft reads every setting below; video-swap-new reads the first six; strip reads only `twitchAdSolutions_playerType`.
 
-**`twitchAdSolutions_reloadPlayerAfterAd`** (default: `true`)
+**`twitchAdSolutions_reloadPlayerAfterAd`** (default: `true`; vaft, video-swap-new)
 - `true` - full player reload after ads (slower, more reliable)
 - `false` - pause/play after ads (faster, less reliable)
 - Not set - uses default (`true`)
 
-**`twitchAdSolutions_playerType`** (default: `popout`)
+**`twitchAdSolutions_playerType`** (default: `popout`; strip's default is `site`)
 - Changes the player type used for access token requests
 - `popout` - popout player context, tends to receive fewer ads (default)
 - `embed` - embedded player context, used for third-party sites
@@ -77,21 +79,25 @@ The scripts support runtime configuration via `localStorage`. Set values in the 
 - `autoplay` - autoplay context, lower quality (360p)
 - Not set - uses default (`popout`)
 
-**`twitchAdSolutions_hideAdOverlay`** (default: not set)
+**`twitchAdSolutions_hideAdOverlay`** (default: not set; vaft, video-swap-new)
 - `true` - hide the "Blocking ads" banner overlay on the video player
 - Not set - banner is visible during ad blocking (default)
 
-**`twitchAdSolutions_pinBackupPlayerType`** (default: `false`)
+**`twitchAdSolutions_pinBackupPlayerType`** (default: `true` in vaft, `false` in video-swap-new)
 - `true` - remember which backup player type worked and try it first on next ad break (saves backup search time)
-- `false` - always iterate through backup types fresh (default)
-- ⚠ **Quality caveat**: if the pinned type is `autoplay`, backups during ad breaks stay at 360p even when a source-quality backup would have worked. Only enable if you prefer consistent ad-break experience over backup quality.
+- `false` - always iterate through backup types fresh
+- ⚠ **Quality caveat**: if the pinned type is `autoplay`, backups during ad breaks stay at 360p even when a source-quality backup would have worked. Set `false` if you prefer backup quality over a faster switch.
 
-**`twitchAdSolutions_reloadCooldownSeconds`** (default: `30`)
+**`twitchAdSolutions_reloadCooldownSeconds`** (default: `30`; vaft, video-swap-new)
 - Minimum seconds between player reloads after ad breaks
 - Prevents CSAI (client-side ad insertion) cascades where a reload triggers Twitch to serve another ad
 - Set to `0` to disable cooldown
 
-**`twitchAdSolutions_disableReloadCap`** (default: not set)
+**`twitchAdSolutions_earlyReloadPollThreshold`** (default: `3` in vaft, `5` in video-swap-new)
+- How many playlist polls in a row (about 2s each) may be entirely ad segments before the player is reloaded early, instead of sitting on a frozen frame
+- Set to `0` to disable early reloads
+
+**`twitchAdSolutions_disableReloadCap`** (default: not set; vaft only)
 - `true` - buffer monitor reloads unlimited times (pre-v47 behavior, risk of reload loops)
 - Not set - buffer monitor reloads at most once per recovery window (default)
 - Only enable if you're seeing genuinely stuck playback that a single reload doesn't fix
@@ -106,6 +112,21 @@ The scripts support runtime configuration via `localStorage`. Set values in the 
 - Set to `false` to revert to the legacy sticky CSAI strip-first path. Use this if you're on a channel/network where backup fetches are unreliable and stripping native is preferable.
 - ⚠ **Bandwidth tradeoff**: extra token fetch on every ad break (~400ms first time per session, much less after `BackupEncodingsM3U8Cache` warms up).
 
+More vaft settings. Most exist to switch one recovery off while tracking down a playback problem:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `twitchAdSolutions_liveMarkerBreakEnd` | not set | `true` ends a break about 3 polls after Twitch marks the playlist live again, instead of waiting ~15 more polls for the leftover ad markers to age out. Experimental. |
+| `twitchAdSolutions_fastAutoplayFirstTry` | `true` | After a break that ended on the 360p `autoplay` backup, try `autoplay` first next time; this resets once a source-quality backup works again. `false` always tries source quality first. |
+| `twitchAdSolutions_driftCorrectionRate` | `1.1` | Playback speed used to catch up to live after a reload. `0` turns it off. |
+| `twitchAdSolutions_recoverFromSilentMute` | `true` | Unmutes after a hard reload if Twitch re-muted the player. `false` keeps a mute you set yourself across reloads. |
+| `twitchAdSolutions_iosSoftReload` | `true` | iPhone and iPad only: reload softly so playback resumes without a tap. `false` allows hard reloads there. |
+| `twitchAdSolutions_disableVodAdBlock` | not set | `true` stops blocking client-side ad requests on replay (VOD) pages. Live pages are never affected. |
+| `twitchAdSolutions_disableInAdGapSeek` | not set | `true` stops seeking past a frozen gap in the buffer during a break. |
+| `twitchAdSolutions_disablePostBreakWedge` | not set | `true` stops the recovery for video frozen with audio still playing after a break. |
+| `twitchAdSolutions_disableOfflineGuard` | not set | `true` lets stall fixes run even while the browser reports it is offline. |
+| `twitchAdSolutions_capturePlaylists` | not set | `true` records playlists around the next ad break for a bug report. See [DEBUG.md](DEBUG.md). |
+
 ```js
 // Faster post-ad transition
 localStorage.setItem('twitchAdSolutions_reloadPlayerAfterAd', 'false');
@@ -116,15 +137,8 @@ localStorage.setItem('twitchAdSolutions_playerType', 'embed');
 // Hide ad blocking banner
 localStorage.setItem('twitchAdSolutions_hideAdOverlay', 'true');
 
-// Restore defaults
-localStorage.removeItem('twitchAdSolutions_reloadPlayerAfterAd');
-localStorage.removeItem('twitchAdSolutions_playerType');
-localStorage.removeItem('twitchAdSolutions_hideAdOverlay');
-localStorage.removeItem('twitchAdSolutions_pinBackupPlayerType');
-localStorage.removeItem('twitchAdSolutions_reloadCooldownSeconds');
-localStorage.removeItem('twitchAdSolutions_disableReloadCap');
-localStorage.removeItem('twitchAdSolutions_preferLowQualityBackup');
-localStorage.removeItem('twitchAdSolutions_backupSwapFirst');
+// Restore every default
+Object.keys(localStorage).filter((k) => k.startsWith('twitchAdSolutions_')).forEach((k) => localStorage.removeItem(k));
 ```
 
 ## Known Extension Conflicts
