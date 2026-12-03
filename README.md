@@ -27,10 +27,10 @@ Alternatively:
 
 **There are better / easier to use methods in the above recommendations.**
 
-- vaft - [userscript](https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/vaft/vaft.user.js) / [ublock](https://raw.githubusercontent.com/Aravind-Sidharthan/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js) / [ublock (permalink)](https://raw.githubusercontent.com/Aravind-Sidharthan/TwitchAdSolutions/9204362074792fe3f554723f31b63aedc60db54d/vaft/vaft-ublock-origin.js)
+- vaft - [userscript](https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/vaft/vaft.user.js) / [ublock](https://raw.githubusercontent.com/Aravind-Sidharthan/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js) / [ublock (permalink)](https://raw.githubusercontent.com/Aravind-Sidharthan/TwitchAdSolutions/3bb331f241f22fe9d0c033112df88ba7515a9965/vaft/vaft-ublock-origin.js)
   - Attempts to get a clean stream as fast as it can
   - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found)
-- video-swap-new - [userscript](https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js) / [ublock](https://raw.githubusercontent.com/Aravind-Sidharthan/TwitchAdSolutions/master/video-swap-new/video-swap-new-ublock-origin.js) / [ublock (permalink)](https://raw.githubusercontent.com/Aravind-Sidharthan/TwitchAdSolutions/9204362074792fe3f554723f31b63aedc60db54d/video-swap-new/video-swap-new-ublock-origin.js)
+- video-swap-new - [userscript](https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js) / [ublock](https://raw.githubusercontent.com/Aravind-Sidharthan/TwitchAdSolutions/master/video-swap-new/video-swap-new-ublock-origin.js) / [ublock (permalink)](https://raw.githubusercontent.com/Aravind-Sidharthan/TwitchAdSolutions/3bb331f241f22fe9d0c033112df88ba7515a9965/video-swap-new/video-swap-new-ublock-origin.js)
   - Attempts to get a clean stream
   - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found)
   - Not recommended, `vaft` is a better script
