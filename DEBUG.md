@@ -90,6 +90,9 @@ Best case — no backup stream switch, no rebuffer gap. The main stream plays un
 | `No ad-free backup stream found` | All backup player types also have ads. Ads may show briefly |
 | `Ads will leak due to missing resolution info` | Stream resolution not found. Rare edge case |
 | `signifiers:` (empty after signifiers:) | Ad detection mismatch. Update to latest version |
+| `Ad detected — ... pod: 2 ad(s), 21s filled (1 of 2 marked so far, 15.2s)` | Twitch marks a pod's ads one at a time; the pod's full length (21s here) is known from the first one, so expect the break to run at least that long |
+| `CSAI ad request ... with NO break detected — vaft never saw this ad` | A client-side ad was requested for the player with no stream break seen. These play outside the playlist, so vaft cannot block them |
+| `CSAI page ad DIRECTORY_BANNER ... outside the player, not a stream ad break` | A banner or browse-page video ad on the directory/following pages (`OUTSTREAM_BROWSE_PAGE_VIDEO` too). Not a stream ad and not something vaft missed |
 
 ### Player issues
 
@@ -99,6 +102,11 @@ Best case — no backup stream switch, no rebuffer gap. The main stream plays un
 | `Video state: readyState=2 networkState=2 ... paused=true` | Player stalled with insufficient data. May self-recover |
 | `Position jumped Xs — starting drift correction` | Player jumped ahead. Drift correction speeds up to catch live edge |
 | `Downgraded reload to pause/play to preserve PiP` | PiP mode active. Using lighter recovery to keep PiP open |
+| `Reloading Twitch player (hard) (FFZ loaded, audio compressor on)` | FrankerFaceZ is running in the page, and whether its audio compressor holds the player. `FFZ loaded` still appears after FFZ is switched off on the extensions page until the Twitch tab is closed or reloaded. Without FFZ there is no note |
+| `FFZ audio compressor replaced the player element on reload — set it to resume` | The compressor swapped the `<video>` during the reload, and vaft set the new one to resume so it does not sit paused |
+| `Post-reload resume — element landed paused after reload (new element, readyState 1, muted, Twitch player reports paused)` | The stream came back paused 3s after a reload and vaft resumed it. The bracket says why: `new element` means something replaced the player (FFZ, or Twitch's hard reload); `Twitch player reports paused` means Twitch itself chose to pause; a low `readyState` means the stream had not loaded yet |
+| `Drift correction rate 1.05x was not applied (the player reads back 1x)` | Another script controls the playback speed and refused vaft's catch-up rate. Usually FFZ with "Allow the player to speed up" turned off, which only accepts 1.1x or more: remove `twitchAdSolutions_driftCorrectionRate` (default 1.1), set it to 1.1 or higher, or turn that FFZ setting on |
+| `Post-reload resume play() resolved — playing` / `... rejected: NotAllowedError` | Whether that resume worked. `NotAllowedError` is the browser's autoplay policy refusing it, so click play once on the page |
 
 ### Twitch API issues
 
@@ -140,10 +148,36 @@ node tools/capture-har.js <channel> --time=15m capture.har
 node tools/fixture-from-polls.js --break --har capture.har > tests/fixtures/<name>.json
 ```
 
+**Hunting prerolls.** Midrolls depend on the streamer, and a logged-out session gets few: three
+channels watched for 26 minutes each on 2026-12-03 served none. A cold first visit is when Twitch
+most often serves an ad, so `--reload-every=3m` reopens the channel every 3 minutes as a brand-new
+viewer, each visit in a fresh browser context (no cookies, no storage):
+
+```
+node tools/capture-har.js <channel> --time=30m prerolls.har --reload-every=3m --inject=vaft/vaft.user.js
+```
+
+It never reloads while a break is running: it waits until ad-laden playlists have stopped for a
+minute, and for two minutes after a request to Twitch's ad host (`edge.ads.twitch.tv`, matched by
+host exactly as vaft does), because a client-side ad never marks the playlist and a reload would
+otherwise cut it off. That two minutes is a guess sized to a few 30s ads, and the guard has not
+yet been seen firing on a real client-side ad. Each visit's line counts those requests.
+
+It runs to the deadline rather than stopping at the first break, and prints a line per visit plus a summary of which visits drew an ad. Every saved playlist carries `_load`, the visit
+that fetched it. It closes any page already open in that browser first, because auto-attach would
+capture it too and credit its playlists to the current visit -- a tab left playing by an earlier
+run doubled every visit's count in testing -- and closes its own tab when it finishes. With
+`--inject`, the console log marks each visit (`load N (fresh profile)`), so vaft's handling of
+each preroll can be read visit by visit. The minimum interval is 45s.
+
 `--break` is what makes that second step produce something committable: a 15-minute capture holds
 ~1400 polls across several rotating signed variant URLs, and feeding all of them in yields a
 fixture tens of megabytes wide. It narrows to **one** variant's run through the break — one only,
 because splicing two rotating URLs together would fabricate a poll sequence that never existed.
+When more than one variant carried ad markers -- a HAR can hold a second, short playback session
+with its own pod -- it keeps the one with the most ad-laden polls, lists the others on stderr with
+a label each, and takes `--variant <label>` to choose another. The master is the one that lists
+the kept variant, not merely the last one fetched before it.
 
 It uses a throwaway profile, so the session is logged out and no credentials are involved. That
 also means ad treatment differs from a signed-in viewer. Only `m3u8` responses are saved, never
@@ -152,9 +186,12 @@ video, which is what keeps the HAR to tens of megabytes.
 #### Capturing a whole pod on one variant, with `tools/capture-pod.js`
 
 `capture-har.js` watches the player, and Twitch's **signed variant URL rotates at the break** — so
-the player's own requests can never span a pod on a single URL. That is why every passively
-captured fixture is truncated, and that truncation was briefly mistaken for Twitch never
-disclosing a pod's later ads.
+the player's own requests can never span a pod on a single URL. All five multi-ad pods captured
+that way with `capture-har.js` stop at their first ad, and that truncation was briefly mistaken
+for Twitch never disclosing a pod's later ads. (Its complete captures, `fulltail` and
+`longmarker`, are one-ad pods.) The one whole multi-ad pod, `midroll-2adpod`, came from the
+in-page `twitchAdSolutions_capturePlaylists` flag, contiguously on one variant -- one capture, so
+not yet evidence that the flag reliably spans a pod.
 
 `capture-pod.js` learns a variant URL from the player, then polls **that one URL** every 2s via
 `fetch()` from inside the page (same origin and cookies as player traffic), straight through the
@@ -329,6 +366,11 @@ that means the capture has holes and its polls are not the consecutive run a fix
 CSAI arm covers a window of polls around each ad request, so a break whose ad requests are sparser
 than that window is captured in patches; the poll cap can also truncate one mid-break. A gapped
 capture is still useful as a record, but do not commit it as a sequence.
+
+Since v68.5.64 `tasCaptureFixture()` splits the capture wherever two polls are more than 10s apart
+and keeps only the run with the ad break (or the last run, if no poll had ad markers), logging
+`Capture held N separate runs of polls ... leaves out M` when it drops any. Gaps under 10s, such as
+a missed poll, are still reported in `maxPollGapMs` and still mean the run is not a clean sequence.
 
 Three things to fix by hand before committing a fixture:
 

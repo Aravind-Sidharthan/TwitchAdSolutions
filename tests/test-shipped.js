@@ -34,6 +34,11 @@ const VSN = ['video-swap-new/video-swap-new.user.js',
              'video-swap-new/video-swap-new-ublock-origin.js',
              'video-swap-new/video-swap-new-ublock-origin-testing.js'];
 const QUIET = 'const console = { log: () => {} };';
+// Fixtures that span a WHOLE multi-ad pod, every ad disclosed and stitched, from the first marker
+// to the release. The sweeps below were written when every multi-ad capture stopped at its first
+// ad; they name these so the truncation claims stay asserted for the rest, and a further whole-pod
+// capture still surfaces as a failure.
+const WHOLE_POD = ['midroll-2adpod-2026-12-03.json', 'midroll-warn-2026-12-03.json'];
 
 // ============================================================
 // videoCodecFamily — v68.5.6 (CODECS may be absent; must never throw)
@@ -172,6 +177,630 @@ console.log('--- getPlayerVideoElement (shipped) ---');
     resolves('root empty and only an unmarked ad present', root([]), doc([adUnmarked]), 'ad');
     resolves('no videos at all', root([]), doc([]), null);
     resolves('player marked falls through to the next unmarked', root([V('player', true)]), doc([V('player', true), adUnmarked]), 'ad');
+}
+
+// ============================================================
+// armFfzCompressorResume — FFZ's compressor swaps the <video> on reload (#270, FFZ#1855)
+// ============================================================
+console.log('--- armFfzCompressorResume (shipped) ---');
+{
+    // Fake clock and timers, so the 100ms poll and the 3000ms window run deterministically.
+    const PRELUDE = `
+        const __logs = []; const console = { log: (m) => __logs.push(m) };
+        let __now = 0; let __timers = []; let __cur = null;
+        const Date = { now: () => __now };
+        const playerBufferState = { userPauseIntent: false };
+        function getPlayerVideoElement() { return __cur; }
+        function setInterval(fn, ms) { const t = { fn, ms, every: true, live: true }; __timers.push(t); return t; }
+        function setTimeout(fn, ms) { const t = { fn, ms, every: false, live: true, at: __now + ms }; __timers.push(t); return t; }
+        function clearInterval(t) { if (t) t.live = false; }
+        function __advance(ms) {
+            const end = __now + ms;
+            while (__now < end) {
+                __now += 100;
+                for (const t of __timers.slice()) {
+                    if (!t.live) continue;
+                    if (t.every) t.fn();
+                    else if (__now >= t.at) { t.live = false; t.fn(); }
+                }
+            }
+        }
+        function __reset(cur) { __now = 0; __timers = []; __cur = cur; __logs.length = 0; playerBufferState.userPauseIntent = false; }
+        function __setCur(v) { __cur = v; }
+        function __liveIntervals() { return __timers.filter(t => t.every && t.live).length; }`;
+    const L = load([extractFunction(VAFT[0], 'armFfzCompressorResume')],
+        ['armFfzCompressorResume', '__advance', '__reset', '__setCur', '__liveIntervals', '__logs', 'playerBufferState'], PRELUDE);
+    const vid = (o) => {
+        const v = Object.assign({ paused: false, ended: false, readyState: 0, autoplay: false, plays: 0, listeners: {} }, o);
+        v.play = () => { v.plays++; return Promise.resolve(); };
+        v.addEventListener = (type, fn) => { v.listeners[type] = fn; };
+        return v;
+    };
+    check('ffz resume: no-op without the compressor marker (non-FFZ users unaffected)', () => {
+        const old = vid({});
+        L.__reset(old);
+        assert.strictEqual(L.armFfzCompressorResume(old), false);
+        assert.strictEqual(L.__liveIntervals(), 0);
+        const fresh = vid({ paused: true });
+        L.__setCur(fresh);
+        L.__advance(3500);
+        assert.strictEqual(fresh.autoplay, false);
+        assert.strictEqual(fresh.plays, 0);
+    });
+    check('ffz resume: no-op when the old element was paused or ended, or is missing', () => {
+        for (const old of [vid({ _ffz_compressor: {}, paused: true }), vid({ _ffz_compressor: {}, ended: true }), null]) {
+            L.__reset(old);
+            assert.strictEqual(L.armFfzCompressorResume(old), false);
+            assert.strictEqual(L.__liveIntervals(), 0);
+        }
+    });
+    check('ffz resume: replacement that lands paused gets autoplay, cleared once playing', () => {
+        const old = vid({ _ffz_compressor: {} });
+        L.__reset(old);
+        assert.strictEqual(L.armFfzCompressorResume(old), true);
+        L.__advance(300);
+        const fresh = vid({ paused: true, readyState: 0 });
+        L.__setCur(fresh);
+        L.__advance(100);
+        assert.strictEqual(fresh.autoplay, true);
+        assert.strictEqual(fresh.plays, 0, 'play() before the source loads would be aborted by the load');
+        assert.strictEqual(L.__logs.length, 1);
+        L.__advance(500);
+        assert.strictEqual(L.__logs.length, 1, 'the same element must be handled only once');
+        fresh.listeners.playing();
+        assert.strictEqual(fresh.autoplay, false);
+    });
+    check('ffz resume: replacement that already has data is also played', () => {
+        const old = vid({ _ffz_compressor: {} });
+        L.__reset(old);
+        L.armFfzCompressorResume(old);
+        const fresh = vid({ paused: true, readyState: 2 });
+        L.__setCur(fresh);
+        L.__advance(100);
+        assert.strictEqual(fresh.plays, 1);
+    });
+    check('ffz resume: autoplay is cleared after 5s even if playing never fires', () => {
+        const old = vid({ _ffz_compressor: {} });
+        L.__reset(old);
+        L.armFfzCompressorResume(old);
+        const fresh = vid({ paused: true });
+        L.__setCur(fresh);
+        L.__advance(100);
+        assert.strictEqual(fresh.autoplay, true);
+        L.__advance(5000);
+        assert.strictEqual(fresh.autoplay, false);
+    });
+    check('ffz resume: leaves a replacement that is already playing alone', () => {
+        const old = vid({ _ffz_compressor: {} });
+        L.__reset(old);
+        L.armFfzCompressorResume(old);
+        const fresh = vid({ paused: false, readyState: 4 });
+        L.__setCur(fresh);
+        L.__advance(100);
+        assert.strictEqual(fresh.autoplay, false);
+        assert.strictEqual(fresh.plays, 0);
+        assert.strictEqual(L.__logs.length, 0);
+    });
+    // Hard reload with the compressor: FFZ swaps inside its setSrc wrapper, then the new media
+    // player instance can swap again. Autoplay left on the first, now detached, would do nothing.
+    check('ffz resume: a second swap inside the window is handled too', () => {
+        const old = vid({ _ffz_compressor: {} });
+        L.__reset(old);
+        L.armFfzCompressorResume(old);
+        const first = vid({ paused: true });
+        L.__setCur(first);
+        L.__advance(200);
+        const second = vid({ paused: true });
+        L.__setCur(second);
+        L.__advance(100);
+        assert.strictEqual(first.autoplay, true);
+        assert.strictEqual(second.autoplay, true);
+        assert.strictEqual(L.__logs.length, 2);
+    });
+    check('ffz resume: a user pause during the window stops the watch', () => {
+        const old = vid({ _ffz_compressor: {} });
+        L.__reset(old);
+        L.armFfzCompressorResume(old);
+        L.__advance(200);
+        L.playerBufferState.userPauseIntent = true;
+        L.__advance(100);
+        assert.strictEqual(L.__liveIntervals(), 0);
+    });
+    check('ffz resume: respects a user pause seen before the replacement', () => {
+        const old = vid({ _ffz_compressor: {} });
+        L.__reset(old);
+        L.armFfzCompressorResume(old);
+        L.playerBufferState.userPauseIntent = true;
+        const fresh = vid({ paused: true, readyState: 4 });
+        L.__setCur(fresh);
+        L.__advance(100);
+        assert.strictEqual(fresh.autoplay, false);
+        assert.strictEqual(fresh.plays, 0);
+    });
+    check('ffz resume: gives up after 3s with no replacement, and acts on nothing later', () => {
+        const old = vid({ _ffz_compressor: {} });
+        L.__reset(old);
+        L.armFfzCompressorResume(old);
+        L.__advance(3200);
+        assert.strictEqual(L.__liveIntervals(), 0);
+        const late = vid({ paused: true, readyState: 4 });
+        L.__setCur(late);
+        L.__advance(500);
+        assert.strictEqual(late.autoplay, false);
+        assert.strictEqual(late.plays, 0);
+    });
+    check('ffz resume: no element mounted mid-swap keeps polling', () => {
+        const old = vid({ _ffz_compressor: {} });
+        L.__reset(old);
+        L.armFfzCompressorResume(old);
+        L.__setCur(null);
+        L.__advance(500);
+        assert.strictEqual(L.__liveIntervals(), 1);
+        const fresh = vid({ paused: true });
+        L.__setCur(fresh);
+        L.__advance(100);
+        assert.strictEqual(fresh.autoplay, true);
+    });
+    check('ffz resume: byte-identical in all four vaft files', () => {
+        const ref = extractFunction(VAFT[0], 'armFfzCompressorResume');
+        for (const f of VAFT) assert.strictEqual(extractFunction(f, 'armFfzCompressorResume'), ref, f);
+    });
+    // The swap happens inside setSrc, so arming after it would capture the replacement as "old".
+    check('ffz resume: armed once per file, guarded, immediately before setSrc', () => {
+        const CALL = '            try { armFfzCompressorResume(preReloadVideo); } catch {}\n';
+        const SET = '            playerState.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: refreshToken });';
+        for (const f of VAFT) {
+            const src = read(f);
+            assert.strictEqual(src.split('armFfzCompressorResume(').length - 1, 2, f + ': expected definition + one call');
+            assert.ok(src.includes(CALL + SET), f + ': call not directly before setSrc');
+        }
+    });
+}
+
+// ============================================================
+// Reload diagnostics — describeFfzForLog / describePausedLanding (issue #270)
+// ============================================================
+console.log('--- reload diagnostics (shipped) ---');
+{
+    const PRELUDE = QUIET + `
+        let window = undefined; let __player = null; let __throwLookup = false;
+        function getPlayerAndState() { if (__throwLookup) throw new Error('x'); return __player ? { player: __player, state: {} } : null; }
+        function __set(w, p, t) { window = w; __player = p; __throwLookup = !!t; }`;
+    const L = load([extractFunction(VAFT[0], 'describeFfzForLog'), extractFunction(VAFT[0], 'describePausedLanding')],
+        ['describeFfzForLog', 'describePausedLanding', '__set'], PRELUDE);
+    check('ffz note: nothing without FFZ in the page (non-FFZ log lines unchanged)', () => {
+        L.__set(undefined); assert.strictEqual(L.describeFfzForLog({}), '');
+        L.__set({}); assert.strictEqual(L.describeFfzForLog({ _ffz_compressor: {} }), '');
+    });
+    check('ffz note: loaded, compressor on / off / unknown', () => {
+        L.__set({ ffz: {} });
+        assert.strictEqual(L.describeFfzForLog({ _ffz_compressor: {} }), ' (FFZ loaded, audio compressor on)');
+        assert.strictEqual(L.describeFfzForLog({}), ' (FFZ loaded, audio compressor off)');
+        assert.strictEqual(L.describeFfzForLog(null), ' (FFZ loaded, audio compressor unknown)');
+    });
+    check('ffz note: a throwing window getter yields nothing rather than throwing into the reload', () => {
+        L.__set(Object.defineProperty({}, 'ffz', { get() { throw new Error('x'); } }));
+        assert.strictEqual(L.describeFfzForLog({}), '');
+    });
+    const v = (o) => Object.assign({ readyState: 0, muted: false }, o);
+    check('paused landing: new element, Twitch paused', () => {
+        L.__set(undefined, { isPaused: () => true });
+        const old = v({}); const cur = v({ readyState: 1, muted: true });
+        assert.strictEqual(L.describePausedLanding(cur, old), ' (new element, readyState 1, muted, Twitch player reports paused)');
+    });
+    check('paused landing: same element, Twitch playing', () => {
+        L.__set(undefined, { isPaused: () => false });
+        const cur = v({ readyState: 4 });
+        assert.strictEqual(L.describePausedLanding(cur, cur), ' (same element, readyState 4, unmuted, Twitch player reports playing)');
+    });
+    check('paused landing: unknowns are stated, not guessed', () => {
+        L.__set(undefined, null);
+        assert.strictEqual(L.describePausedLanding(v({}), null), ' (pre-reload element unknown, readyState 0, unmuted, Twitch player reports unknown)');
+        L.__set(undefined, null, true);
+        assert.strictEqual(L.describePausedLanding(v({}), null), ' (pre-reload element unknown, readyState 0, unmuted, Twitch player reports unknown)');
+        L.__set(undefined, { isPaused: () => { throw new Error('x'); } });
+        assert.ok(L.describePausedLanding(v({}), null).endsWith('Twitch player reports unknown)'));
+    });
+    check('reload diagnostics: byte-identical in all four vaft files', () => {
+        for (const name of ['describeFfzForLog', 'describePausedLanding']) {
+            const ref = extractFunction(VAFT[0], name);
+            for (const f of VAFT) assert.strictEqual(extractFunction(f, name), ref, f + ' ' + name);
+        }
+    });
+    // preReloadVideo is read by the setTimeout(…, 3000) closure, so it must be declared in the
+    // reload branch before the log line, and every use must sit after that declaration.
+    check('reload diagnostics: wired into the reload line and the 3000ms resume line', () => {
+        for (const f of VAFT) {
+            const src = read(f);
+            const decl = src.indexOf('            let preReloadVideo = null;\n            try { preReloadVideo = getPlayerVideoElement(); } catch {}\n');
+            assert.ok(decl > 0, f + ': preReloadVideo declaration');
+            assert.strictEqual(src.split('let preReloadVideo').length - 1, 1, f);
+            const logLine = src.indexOf("console.log('[AD DEBUG] Reloading Twitch player' + (hardReload ? ' (hard)' : ' (soft)') + describeFfzForLog(preReloadVideo));");
+            const arm = src.indexOf('try { armFfzCompressorResume(preReloadVideo); } catch {}');
+            const landed = src.indexOf("element landed paused after reload' + describePausedLanding(postReloadVideo, preReloadVideo));");
+            assert.ok(decl < logLine && logLine < arm && arm < landed, f + ': order decl < log < arm < resume');
+            assert.strictEqual(src.slice(decl).split('preReloadVideo').length - 1, 5, f + ': no other use of preReloadVideo');
+        }
+    });
+}
+
+// ============================================================
+// startDriftCorrection — a refused playbackRate is reported (FFZ "Allow the player to speed up")
+// ============================================================
+console.log('--- startDriftCorrection rate read-back (shipped) ---');
+{
+    const PRELUDE = `
+        const __logs = []; const console = { log: (m) => __logs.push(m) };
+        let DriftCorrectionRate = 1.1; let driftCatchUpInterval = null; let driftCatchUpTimeout = null; let driftVideoElement = null;
+        let __timers = [];
+        function setInterval(fn, ms) { const t = { fn, ms }; __timers.push(t); return t; }
+        function setTimeout(fn, ms) { const t = { fn, ms }; __timers.push(t); return t; }
+        function clearInterval() {} function clearTimeout() {}
+        function getPlayerVideoElement() { return null; }
+        function __reset(rate) { DriftCorrectionRate = rate; __logs.length = 0; __timers = []; }
+        function __restoreTimer() { return __timers.find(t => t.ms === 30000); }`;
+    const L = load([extractFunction(VAFT[0], 'startDriftCorrection')],
+        ['startDriftCorrection', '__reset', '__restoreTimer', '__logs'], PRELUDE);
+    // FFZ's installPlaybackRate with allow-catchup off (src/sites/shared/player.jsx), reduced to
+    // its accept/refuse rule: 1, below 1, or 1.1 and above are applied; the rest are dropped.
+    const ffzVideo = () => {
+        let rate = 1;
+        return { get playbackRate() { return rate; },
+                 set playbackRate(v) { if (v === 1 || v < 1 || v >= 1.1) rate = v; } };
+    };
+    const plainVideo = () => ({ playbackRate: 1 });
+    const refusals = () => L.__logs.filter((m) => m.includes('was not applied')).length;
+    check('drift rate: an accepted rate logs no refusal (plain element, and FFZ at the default 1.1)', () => {
+        L.__reset(1.1);
+        L.startDriftCorrection(plainVideo());
+        L.startDriftCorrection(ffzVideo());
+        assert.strictEqual(refusals(), 0);
+        L.__reset(1.05);
+        L.startDriftCorrection(plainVideo());
+        assert.strictEqual(refusals(), 0);
+    });
+    check('drift rate: FFZ refusing 1.05 is reported once, naming the rate and what it reads back', () => {
+        L.__reset(1.05);
+        const v = ffzVideo();
+        L.startDriftCorrection(v);
+        assert.strictEqual(v.playbackRate, 1, 'the fake must actually refuse');
+        assert.strictEqual(refusals(), 1);
+        assert.ok(L.__logs.find((m) => m.includes('was not applied')).includes('rate 1.05x was not applied (the player reads back 1x)'));
+        L.startDriftCorrection(ffzVideo());
+        assert.strictEqual(refusals(), 1, 'once per page, not per correction');
+    });
+    check('drift rate: a refusal still arms the 30s restore to 1.0', () => {
+        L.__reset(1.05);
+        const v = ffzVideo();
+        L.startDriftCorrection(v);
+        const t = L.__restoreTimer();
+        assert.ok(t, '30s restore armed');
+        t.fn();
+        assert.strictEqual(v.playbackRate, 1);
+    });
+    check('drift rate: read-back byte-identical in all four vaft files', () => {
+        const ref = extractFunction(VAFT[0], 'startDriftCorrection');
+        assert.ok(ref.includes('videoElement.playbackRate !== DriftCorrectionRate'));
+        for (const f of VAFT) assert.strictEqual(extractFunction(f, 'startDriftCorrection'), ref, f);
+    });
+}
+
+// ============================================================
+// localStorage hook — writes that bypass setItem (FFZ scroll volume) are adopted
+// ============================================================
+// The hook lives inside onContentLoaded, so its block is sliced out by its own boundaries and run
+// against a fake Storage that, like the real one, turns a plain property write into a stored item.
+console.log('--- localStorage hook (shipped) ---');
+{
+    const sliceHook = (f) => {
+        const src = read(f);
+        const A = '        // Hooks for preserving volume / resolution\n';
+        const B = "            localStorageHookFailed = true;\n        }\n";
+        const i = src.indexOf(A);
+        const j = src.indexOf(B, i);
+        assert.ok(i > 0 && j > i, f + ': hook block found');
+        return src.slice(i, j + B.length);
+    };
+    // vaft 68.5.62 first; video-swap-new and strip carry the same hook and got the same fix.
+    const LS_VSN = ['video-swap-new/video-swap-new.user.js', 'video-swap-new/video-swap-new-ublock-origin.js',
+                    'video-swap-new/video-swap-new-ublock-origin-testing.js'];
+    const LS_FILES = VAFT.concat(LS_VSN, ['strip/strip.user.js']);
+    const METHODS = ['getItem', 'setItem', 'removeItem'];
+    const makeStorage = (init) => {
+        const data = new Map(Object.entries(init || {}));
+        const methods = {
+            getItem(k) { return data.has(k) ? data.get(k) : null; },
+            setItem(k, v) { data.set(k, String(v)); },
+            removeItem(k) { data.delete(k); },
+        };
+        const target = Object.assign({}, methods);
+        const proxy = new Proxy(target, {
+            get(t, k) { return k in t ? t[k] : (data.has(k) ? data.get(k) : undefined); },
+            // Assigning a method name replaces the method (Chrome lets the hook install);
+            // anything else is a stored item, which is what `localStorage.volume = x` does.
+            set(t, k, v) { if (METHODS.includes(k)) t[k] = v; else data.set(k, String(v)); return true; },
+        });
+        return { proxy, data };
+    };
+    const run = (f, init) => {
+        const st = makeStorage(init);
+        const listeners = {};
+        const win = { addEventListener: (type, fn) => { listeners[type] = fn; } };
+        const body = 'let localStorageHookFailed = false;\n' + sliceHook(f) + '\nreturn localStorageHookFailed;';
+        const logs = [];
+        const failed = new Function('localStorage', 'window', 'maskAsNative', 'console', body)(st.proxy, win, (fn) => fn, { log: (m) => logs.push(m) });
+        assert.strictEqual(failed, false);
+        return { ls: st.proxy, data: st.data, logs, fire: (e) => listeners.storage(Object.assign({ storageArea: st.proxy }, e)) };
+    };
+    check('ls hook: a property write to volume (FFZ scroll) is seen by getItem', () => {
+        for (const f of LS_FILES) {
+            const t = run(f, { volume: '0.5' });
+            assert.strictEqual(t.ls.getItem('volume'), '0.5');
+            t.ls.volume = 0.3;
+            assert.strictEqual(t.ls.getItem('volume'), '0.3', f);
+            assert.strictEqual(t.logs.filter((m) => m.includes('"volume" was changed without setItem')).length, 1, f);
+            t.ls.volume = 0.2;
+            assert.strictEqual(t.ls.getItem('volume'), '0.2', f);
+            assert.strictEqual(t.logs.filter((m) => m.includes('was changed without setItem')).length, 1, f + ': once per key');
+        }
+    });
+    check('ls hook: nothing is logged when every write goes through setItem', () => {
+        for (const f of LS_FILES) {
+            const t = run(f, { volume: '0.5' });
+            t.ls.setItem('volume', '0.4');
+            t.ls.getItem('volume');
+            assert.strictEqual(t.logs.length, 0, f);
+        }
+    });
+    check('ls hook: the reload restore no longer writes the stale volume back', () => {
+        for (const f of LS_FILES) {
+            const t = run(f, { volume: '0.5' });
+            t.ls.volume = 0.3;
+            const captured = t.ls.getItem('volume');// what doTwitchPlayerTask reads before setSrc
+            t.ls.setItem('volume', captured);// the 3000ms restore
+            assert.strictEqual(t.data.get('volume'), '0.3', f);
+        }
+    });
+    check('ls hook: setItem behaves as before (cache serves the written value)', () => {
+        for (const f of LS_FILES) {
+            const t = run(f, { 'video-quality': '{"default":"1080p60"}' });
+            t.ls.setItem('video-quality', '{"default":"720p60"}');
+            assert.strictEqual(t.ls.getItem('video-quality'), '{"default":"720p60"}', f);
+            assert.strictEqual(t.ls.getItem('volume'), null, f);
+            t.ls.setItem('volume', 0.7);// non-string: cache keeps it raw, as before
+            assert.strictEqual(t.ls.getItem('volume'), 0.7, f);
+        }
+    });
+    check('ls hook: another tab\'s write (storage event) is still not adopted', () => {
+        for (const f of LS_FILES) {
+            const t = run(f, { 'video-quality': '{"default":"1080p60"}' });
+            t.data.set('video-quality', '{"default":"160p30"}');
+            t.fire({ key: 'video-quality', newValue: '{"default":"160p30"}' });
+            assert.strictEqual(t.ls.getItem('video-quality'), '{"default":"1080p60"}', f);
+            // A later same-tab bypass write is adopted again.
+            t.ls['video-quality'] = '{"default":"480p30"}';
+            assert.strictEqual(t.ls.getItem('video-quality'), '{"default":"480p30"}', f);
+        }
+    });
+    check('ls hook: another tab clearing storage is not adopted either', () => {
+        for (const f of LS_FILES) {
+            const t = run(f, { volume: '0.5' });
+            t.data.clear();
+            t.fire({ key: null, newValue: null });
+            assert.strictEqual(t.ls.getItem('volume'), '0.5', f);
+        }
+    });
+    check('ls hook: sessionStorage events are ignored', () => {
+        for (const f of LS_FILES) {
+            const t = run(f, { volume: '0.5' });
+            t.fire({ storageArea: {}, key: 'volume', newValue: '0.9' });
+            t.ls.volume = 0.9;// same-tab write of that same value must still be adopted
+            assert.strictEqual(t.ls.getItem('volume'), '0.9', f);
+        }
+    });
+    check('ls hook: a same-tab removeItem is adopted (null), uncached keys pass through', () => {
+        for (const f of LS_FILES) {
+            const t = run(f, { volume: '0.5', other: 'x' });
+            t.ls.removeItem('volume');
+            assert.strictEqual(t.ls.getItem('volume'), null, f);
+            assert.strictEqual(t.ls.getItem('other'), 'x', f);
+        }
+    });
+    check('ls hook: byte-identical in all four vaft files', () => {
+        const ref = sliceHook(VAFT[0]);
+        assert.ok(ref.includes('syncedRealValues'));
+        for (const f of VAFT) assert.strictEqual(sliceHook(f), ref, f);
+    });
+    check('ls hook: byte-identical in all three video-swap-new files', () => {
+        const ref = sliceHook(LS_VSN[0]);
+        assert.ok(ref.includes('syncedRealValues'));
+        for (const f of LS_VSN) assert.strictEqual(sliceHook(f), ref, f);
+    });
+}
+
+// strip's conflict guard (ported from rrro0orrr 6264e0f): a skipped strip must leave the active
+// script's version marker alone. Lowering it let a duplicate install of a newer script start twice.
+console.log('--- strip conflict guard (shipped) ---');
+check('strip: skipping leaves a newer script\'s version marker untouched', () => {
+    const src = read('strip/strip.user.js');
+    const start = src.indexOf('    const ourTwitchAdSolutionsVersion = ');
+    // Anchored on the newline: the old code's line inside the if block carries this text too.
+    const end = src.indexOf('\n    window.twitchAdSolutionsVersion = ourTwitchAdSolutionsVersion;', start);
+    assert.ok(start > 0 && end > start, 'conflict guard found');
+    const window = { twitchAdSolutionsVersion: 148 };
+    const ran = new Function('window', 'console', src.slice(start, end) + '\nreturn "ran";')(window, { log: () => {} });
+    assert.strictEqual(ran, undefined, 'strip did not skip');
+    assert.strictEqual(window.twitchAdSolutionsVersion, 148);
+});
+
+// ============================================================
+// CSAI page ads (v68.5.63) — browse-page formats are not stream breaks
+// ============================================================
+// On the directory and following pages Twitch requests DIRECTORY_BANNER and
+// OUTSTREAM_BROWSE_PAGE_VIDEO from edge.ads.twitch.tv, both carrying bp=midroll. They were logged
+// as midrolls "vaft never saw" and armed the playlist capture (issue #270 logs; a capture with
+// page-load polls 35 minutes before its break). URLs are shaped like the ones in those logs.
+console.log('--- CSAI page ads (shipped) ---');
+{
+    const U = (q) => 'https://edge.ads.twitch.tv/ads?dur=60&dt=2&' + q + '&pbid=twitch&plat=web';
+    for (const f of VAFT) {
+        check(f + ': csaiAdType tells page ads from stream ads', () => {
+            const { csaiAdType } = load([extractFunction(f, 'csaiAdType')], ['csaiAdType'], QUIET);
+            assert.strictEqual(csaiAdType(U('afmt=DIRECTORY_BANNER&bp=midroll')), 'page ad DIRECTORY_BANNER');
+            assert.strictEqual(csaiAdType(U('afmt=OUTSTREAM_BROWSE_PAGE_VIDEO&bp=midroll')), 'page ad OUTSTREAM_BROWSE_PAGE_VIDEO');
+            // Anything else keeps the bp= classification, afmt or not.
+            assert.strictEqual(csaiAdType(U('bp=midroll')), 'midroll');
+            assert.strictEqual(csaiAdType(U('afmt=VIDEO&bp=preroll')), 'preroll');
+            assert.strictEqual(csaiAdType(U('afmt=STANDARD_VIDEO')), 'unknown');
+            // afmt is read as a parameter, not found anywhere in the URL.
+            assert.strictEqual(csaiAdType(U('xafmt=DIRECTORY_BANNER&bp=midroll')), 'midroll');
+        });
+    }
+    // countCsaiRequest, run against a recording postTwitchWorkerMessage and console.
+    const run = (f, calls) => {
+        const logs = [], sent = [];
+        const PRE = `const console = { log: (m) => __logs.push(m) };
+            let CapturePlaylists = true; let csaiCaptureArmedAt = 0;
+            const csaiRequestCounts = Object.create(null);
+            const playerBufferState = { inAdBreak: false, channelName: 'chan' };
+            function postTwitchWorkerMessage(k) { __sent.push(k); }`;
+        const fn = new Function('__logs', '__sent', PRE + '\n' + extractFunction(f, 'countCsaiRequest')
+            + '\nreturn { countCsaiRequest, setNow: (t) => { csaiCaptureArmedAt = t; } };')(logs, sent);
+        for (const [type, t] of calls) { fn.setNow(-1e12); fn.countCsaiRequest(type, t || 'fetch'); }
+        return { logs, sent };
+    };
+    for (const f of VAFT) {
+        check(f + ': a page ad neither arms the capture nor claims a missed ad', () => {
+            const r = run(f, [['page ad DIRECTORY_BANNER']]);
+            assert.deepStrictEqual(r.sent, [], 'a page ad must not arm the playlist capture');
+            assert.strictEqual(r.logs.length, 1);
+            assert.ok(r.logs[0].includes('page ad DIRECTORY_BANNER'), r.logs[0]);
+            assert.ok(r.logs[0].includes('outside the player'), r.logs[0]);
+            assert.ok(!r.logs[0].includes('vaft never saw'), r.logs[0]);
+        });
+        check(f + ': a stream midroll still arms and still reports the miss', () => {
+            const r = run(f, [['midroll']]);
+            assert.deepStrictEqual(r.sent, ['ArmCapture']);
+            assert.ok(r.logs[0].includes('vaft never saw this ad'), r.logs[0]);
+        });
+        check(f + ': page-ad lines are deduped like the rest (first, then every 10th)', () => {
+            const r = run(f, Array.from({ length: 20 }, () => ['page ad OUTSTREAM_BROWSE_PAGE_VIDEO']));
+            assert.strictEqual(r.logs.length, 3);
+            assert.ok(r.logs[2].includes('20 of this format so far'), r.logs[2]);
+        });
+        check(f + ': both CSAI call sites classify through csaiAdType', () => {
+            assert.strictEqual(read(f).split('const csaiType = csaiAdType(csaiUrl);').length - 1, 2);
+        });
+    }
+}
+
+// ============================================================
+// Ad-detected line leads with the pod's filled length while ads are unmarked (v68.5.63)
+// ============================================================
+// Sliced from processM3U8 by its own boundaries and run with the inputs it reads.
+console.log('--- ad-detected pod line (shipped) ---');
+{
+    const slicePodInfo = (f) => {
+        const src = read(f);
+        const i = src.indexOf('                const podInfo = declaredAds > 0');
+        const j = src.indexOf("                    : ' ad(s), no declared duration';", i);
+        assert.ok(i > 0 && j > i, f + ': podInfo block found');
+        return src.slice(i, j) + "                    : ' ad(s), no declared duration';\n";
+    };
+    const pod = (f, podLength, declaredAds, declaredSec, podSeconds) =>
+        new Function('podLength', 'declaredAds', 'declaredSec', 'declared',
+            slicePodInfo(f) + 'return podInfo;')(podLength, declaredAds, declaredSec, { podSeconds });
+    for (const f of VAFT) {
+        check(f + ': unmarked ads -> the pod filled length leads (the 2-ad, 21s pod)', () => {
+            assert.strictEqual(pod(f, 2, 1, 15.241, 21), ' ad(s), 21s filled (1 of 2 marked so far, 15.2s)');
+        });
+        check(f + ': every ad marked, or no pod length -> the line is as before', () => {
+            assert.strictEqual(pod(f, 2, 2, 21.482, 21), ' ad(s), 21.5s declared');
+            assert.strictEqual(pod(f, 1, 1, 30.241, 30), ' ad(s), 30.2s declared');
+            assert.strictEqual(pod(f, 3, 1, 30.2, 0), ' ad(s), 30.2s declared (1 marked in window)');
+            assert.strictEqual(pod(f, 1, 2, 45.4, 30), ' ad(s), 45.4s declared (2 marked in window)');
+            assert.strictEqual(pod(f, 2, 0, 0, 0), ' ad(s), no declared duration');
+        });
+    }
+}
+
+// ============================================================
+// tasCaptureFixture keeps only the contiguous run around the break (v68.5.64)
+// ============================================================
+// A real capture held 5 page-load polls, then nothing for 35 minutes, then the break, and the
+// fixture reported maxPollGapMs 2089138. Split at >10s gaps (tools/fixture-from-polls.js --break).
+console.log('--- capture fixture run selection (shipped) ---');
+{
+    const P = (at, ads, raw) => ({ at, rawHasAds: !!ads, raw: raw || ('poll@' + at), signifiers: ads ? ['stitched-ad'] : [] });
+    const seq = (start, n, adsFrom, adsTo) => Array.from({ length: n }, (_, i) =>
+        P(start + i * 2000, i >= (adsFrom ?? n) && i < (adsTo ?? n)));
+    for (const f of VAFT) {
+        // Loaded inside each check: a missing helper must fail its tests, not crash the suite.
+        const pick = (cap) => load([extractFunction(f, 'pickCaptureRun')], ['pickCaptureRun'], QUIET).pickCaptureRun(cap);
+        check(f + ': a contiguous capture is kept whole', () => {
+            const cap = seq(0, 10, 3, 7);
+            const r = pick(cap);
+            assert.strictEqual(r.kept.length, 10);
+            assert.strictEqual(r.dropped, 0);
+            assert.strictEqual(r.runs, 1);
+        });
+        check(f + ': page-load polls 35 minutes before the break are left out', () => {
+            const early = seq(0, 5);
+            const brk = seq(2089138, 35, 3, 30);
+            const r = pick(early.concat(brk));
+            assert.strictEqual(r.kept.length, 35);
+            assert.strictEqual(r.kept[0], brk[0]);
+            assert.strictEqual(r.dropped, 5);
+            assert.strictEqual(r.runs, 2);
+        });
+        check(f + ': the run with the break wins over a later clean run', () => {
+            const brk = seq(0, 8, 2, 6);
+            const later = seq(600000, 4);
+            const r = pick(brk.concat(later));
+            assert.strictEqual(r.kept[0], brk[0]);
+            assert.strictEqual(r.kept.length, 8);
+        });
+        check(f + ': two breaks -> the last one; no break (CSAI-armed) -> the last run', () => {
+            const a = seq(0, 6, 1, 4), b = seq(900000, 6, 1, 4);
+            assert.strictEqual(pick(a.concat(b)).kept[0], b[0]);
+            const c = seq(0, 4), d = seq(900000, 3);
+            assert.strictEqual(pick(c.concat(d)).kept[0], d[0]);
+        });
+        check(f + ': exactly 10s is still one run, just over splits; a missing timestamp never splits', () => {
+            assert.strictEqual(pick([P(0, 1), P(10000, 1)]).runs, 1);
+            assert.strictEqual(pick([P(0, 1), P(10001, 1)]).runs, 2);
+            assert.strictEqual(pick([P(0, 1), { rawHasAds: true }, P(999999, 1)]).runs, 1);
+            assert.deepStrictEqual(pick([]), { kept: [], dropped: 0, runs: 0 });
+        });
+        // The builder end to end: sliced out of the IIFE and run against a stub window.
+        check(f + ': the fixture describes only the kept run, and says what it left out', () => {
+            const src = read(f);
+            const i = src.indexOf('    window.tasCaptureFixture = () => {');
+            const j = src.indexOf('\n    };\n', i);
+            assert.ok(i > 0 && j > i, 'builder found');
+            const logs = [];
+            const win = { __tasCapture: seq(0, 5).concat(seq(2089138, 12, 2, 9)) };
+            new Function('window', 'console', extractFunction(f, 'pickCaptureRun') + '\n' + src.slice(i, j + 6))(win, { log: (m) => logs.push(m) });
+            const fx = win.tasCaptureFixture();
+            assert.strictEqual(fx.polls, 12);
+            assert.strictEqual(fx.mediaPolls.length, 12);
+            assert.strictEqual(fx.pollsWithAds, 7);
+            assert.strictEqual(fx.maxPollGapMs, 2000);
+            assert.strictEqual(fx.trigger, 'ssai');
+            assert.strictEqual(logs.length, 1);
+            assert.ok(logs[0].includes('2 separate runs') && logs[0].includes('leaves out 5'), logs[0]);
+            // A contiguous capture logs nothing extra.
+            const logs2 = [];
+            const win2 = { __tasCapture: seq(0, 6, 1, 4) };
+            new Function('window', 'console', extractFunction(f, 'pickCaptureRun') + '\n' + src.slice(i, j + 6))(win2, { log: (m) => logs2.push(m) });
+            assert.strictEqual(win2.tasCaptureFixture().polls, 6);
+            assert.strictEqual(logs2.length, 0);
+        });
+    }
+    check('capture run selection: byte-identical in all four vaft files', () => {
+        const ref = extractFunction(VAFT[0], 'pickCaptureRun');
+        for (const f of VAFT) assert.strictEqual(extractFunction(f, 'pickCaptureRun'), ref, f);
+    });
 }
 
 // ============================================================
@@ -530,6 +1159,7 @@ const asyncChecks = (async () => {
         });
     })();
     await braveFixRetryHeaders();
+    await braveFixRetryFailure();
     return logs;
 })();
 
@@ -685,9 +1315,12 @@ function postReloadResume() {
             const block = src.slice(i, j);
             // Release logs the rejection inline; the testing pair routes through playPlayer(),
             // which logs it too. Either is fine — a silent catch is not.
-            assert.ok(block.includes("postReloadVideo.play()?.catch?.((err)")
+            assert.ok(block.includes("postReloadVideo.play()?.then?.(() => console.log('[AD DEBUG] Post-reload resume play() resolved")
                    || block.includes('playPlayer(postReloadVideo,'),
                 f + ' resumes a paused element after reload');
+            assert.ok(block.includes("(err) => console.log('[AD DEBUG] Post-reload resume play() rejected: '")
+                   || block.includes('playPlayer(postReloadVideo,'),
+                f + ' logs the post-reload play() rejection');
             assert.ok(!block.includes('postReloadVideo.play()?.catch?.(() => {})'),
                 f + ' does not swallow the post-reload play() rejection — whether the browser '
                   + 'refused it is the whole diagnostic for a "still paused" report');
@@ -2290,7 +2923,9 @@ function streamInfoFieldCounts() {
             // test passes with that swap in place.
             // The reference end feeds BOTH the tail and the detect-to-end figure, so one
             // assertion covers the arithmetic of both.
-            assert.ok(src.includes('const refEnd = havePod ? streamInfo.AdPodEndAt : streamInfo.AdDeclaredEndAt;'),
+            // The reference end is now chosen by running the shipped block (tailReferenceEnd),
+            // which pins the arithmetic on real values; here, only that the choice exists.
+            assert.ok(src.includes('const refEnd = podFullyMarked ? Math.max(streamInfo.AdPodEndAt, streamInfo.AdDeclaredEndAt)'),
                 f + ': the tail must be measured from the pod end when there is one');
             assert.ok(src.includes('const tailSec = (endEdge - refEnd) / 1000;'),
                 f + ': the tail must come from the reference end');
@@ -2464,6 +3099,59 @@ check('tool: capturedAt is the capture date, not the date the tool ran', () => {
             'with no ad-laden poll there is no window to choose, so nothing is dropped');
     });
 
+    // A HAR can hold two playback sessions with different breaks: a 35-minute scan (2026-12-03)
+    // also caught short 360p-only side sessions carrying their own ad pod. The first ad-laden poll
+    // used to choose the variant, which there was an 18s side session, not the 55-poll break.
+    // Synthetic URLs that end alike, as Twitch's signed paths do.
+    const SIDE = 'https://aps21.example.net/v1/playlist/SideToken000EndsAlike.m3u8';
+    const MAIN = 'https://aps21.example.net/v1/playlist/MainToken111EndsAlike.m3u8';
+    const OTHER = 'https://aps22.example.net/v1/playlist/OtherTok222EndsAlike.m3u8';
+    const twoSessions = () => {
+        const AD = '#EXTM3U\n#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",DURATION=30.0\n#EXTINF:2.000,DCM|1\nhttps://h.example.net/ad.ts\n';
+        const CLEAN = '#EXTM3U\n#EXTINF:2.000,live\nhttps://h.example.net/clean.ts\n';
+        const polls = [];
+        for (let i = 0; i < 60; i++) {
+            polls.push({ text: i >= 30 && i < 50 ? AD : CLEAN, at: i * 2000, url: MAIN });
+            if (i >= 5 && i < 11) { polls.push({ text: AD, at: i * 2000 + 1, url: SIDE }); }
+            if (i >= 30 && i < 40) { polls.push({ text: AD, at: i * 2000 + 2, url: OTHER }); }
+        }
+        return polls;
+    };
+    check('tool: --break keeps the variant with the most ad-laden polls, not the first', () => {
+        const w = tool.breakWindow(twoSessions(), 3, 12);
+        assert.ok(w.every((p) => p.url === MAIN), 'kept ' + [...new Set(w.map((p) => p.url))].join(','));
+        assert.strictEqual(w.filter((p) => p.text.includes('twitch-stitched-ad')).length, 20);
+        assert.deepStrictEqual(tool.breakCandidates(twoSessions()).map((c) => c.adPolls), [20, 10, 6]);
+    });
+    check('tool: --break groups a variant by URL path, so a per-poll query cannot split it', () => {
+        const polls = twoSessions().map((p, i) => (p.url === SIDE ? Object.assign({}, p, { url: SIDE + '?n=' + i }) : p));
+        assert.deepStrictEqual(tool.breakCandidates(polls).map((c) => c.adPolls), [20, 10, 6]);
+        assert.strictEqual(tool.breakWindow(polls, 3, 12, tool.variantLabel(SIDE)).filter((p) => p.text.includes('twitch-stitched-ad')).length, 6);
+    });
+    check('tool: --variant picks by printed label or path part, and refuses an ambiguous match', () => {
+        const polls = twoSessions();
+        assert.strictEqual(tool.variantLabel(SIDE), 'aps21/SideToken000');
+        assert.ok(tool.breakWindow(polls, 3, 12, tool.variantLabel(SIDE)).every((p) => p.url === SIDE));
+        assert.ok(tool.breakWindow(polls, 3, 12, 'OtherTok').every((p) => p.url === OTHER));
+        // The shared ending matches all three; a suffix rule would have silently chosen one.
+        assert.throws(() => tool.breakWindow(polls, 3, 12, 'EndsAlike.m3u8'), /3 ad-laden variants match/);
+        assert.throws(() => tool.breakWindow(polls, 3, 12, 'nope'), /no ad-laden variant matches/);
+        assert.throws(() => tool.parseArgs(['--har', 'c.har', '--variant', 'x']), /only applies with --break/);
+        assert.strictEqual(tool.parseArgs(['--break', '--har', 'c.har', '--variant', 'x']).variant, 'x');
+    });
+    check('tool: the master is the one listing the kept variant, not merely the latest before it', () => {
+        const mMain = { at: 0, text: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1920x1080\n' + MAIN + '?sig=a\n' };
+        // Fetched later, still before the break, listing only the side session's variant.
+        const mSide = { at: 9000, text: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=640x360\n' + SIDE + '\n' };
+        const w = tool.breakWindow(twoSessions(), 3, 12);
+        assert.strictEqual(tool.pickMaster([mMain, mSide], w), mMain.text, 'paired with a master that never listed it');
+        // Nothing lists the variant: the time rule decides, as before.
+        assert.strictEqual(tool.pickMaster([mMain, mSide], [{ text: '', at: 60000, url: OTHER }]), mSide.text);
+        assert.strictEqual(tool.pickMaster([], w), null);
+        assert.ok(read('tools/fixture-from-polls.js').includes('master = pickMaster(har.masters, polls);'),
+            '--break must re-pair the master with the window it kept');
+    });
+
 // --time=40m exists because a positional 2400 invites an off-by-60, and a unit bug would
     // silently turn a 40-minute scan into a 40-second one. The capture script guards its CLI
     // behind require.main so this is importable at all; it used to start a capture on require.
@@ -2514,7 +3202,9 @@ check('tool: capturedAt is the capture date, not the date the tool ran', () => {
             [['c', 'out.har'],                                                 'out.har', 900, 9222, false],
             [['c'],                                                            'capture.har', 900, 9222, false],
             [['c', '--port', '9240', '--time=90s', 'x.har'],                   'x.har', 90, 9240, false],
-            [['c', '--inject=vaft/vaft.user.js', '--time=30m', 'y.har'],       'y.har', 1800, 9222, false]
+            [['c', '--inject=vaft/vaft.user.js', '--time=30m', 'y.har'],       'y.har', 1800, 9222, false],
+            // The new flag must not be read as the channel or the output file.
+            [['c', '--reload-every=3m', '--time=26m', 'z.har', '--port', '9241'], 'z.har', 1560, 9241, false]
         ];
         for (const [argv, out, secs, port, all] of cases) {
             const r = parseCli(argv);
@@ -2526,7 +3216,31 @@ check('tool: capturedAt is the capture date, not the date the tool ran', () => {
             assert.strictEqual(r.channel, 'c', label + ': wrong channel');
             assert.strictEqual(r.inject, argv.includes('--inject=vaft/vaft.user.js') ? 'vaft/vaft.user.js' : null,
                 label + ': wrong --inject');
+            assert.strictEqual(r.reloadEvery, argv.includes('--reload-every=3m') ? 180 : 0, label + ': wrong --reload-every');
         }
+    });
+
+    // Preroll mode reopens the channel as a fresh viewer each interval. Its one decision must
+    // never cut a break short, and must not start a visit too late to play.
+    check('tool: preroll mode reloads on the interval, never mid-break or right before the deadline', () => {
+        const { shouldReload } = require('../tools/capture-har.js');
+        const M = 60000, T0 = 1e6, END = T0 + 30 * M;
+        assert.strictEqual(shouldReload(T0 + 3 * M, T0, 0, END, 0), false, 'off when no interval');
+        assert.strictEqual(shouldReload(T0 + 2 * M, T0, 0, END, 3 * M), false, 'before the interval');
+        assert.strictEqual(shouldReload(T0 + 3 * M, T0, 0, END, 3 * M), true, 'at the interval');
+        assert.strictEqual(shouldReload(T0 + 3 * M, T0, T0 + 3 * M - 30000, END, 3 * M), false, 'an ad 30s ago: break running');
+        assert.strictEqual(shouldReload(T0 + 3 * M, T0, T0 + 3 * M - 61000, END, 3 * M), true, 'last ad over a minute ago');
+        assert.strictEqual(shouldReload(END - 40000, T0, 0, END, 3 * M), false, 'too close to the deadline');
+        // A client-side ad marks no playlist; its ad-host request holds reloads for two minutes.
+        assert.strictEqual(shouldReload(T0 + 3 * M, T0, 0, END, 3 * M, T0 + 3 * M - 90000), false, 'client-side ad 90s ago');
+        assert.strictEqual(shouldReload(T0 + 3 * M, T0, 0, END, 3 * M, T0 + 3 * M - 121000), true, 'client-side ad over 2 min ago');
+        const src = read('tools/capture-har.js');
+        // A fresh context per visit is what makes it cold; a leftover page would be counted too.
+        assert.ok(src.includes("send('Target.createBrowserContext'"), 'visits must get a fresh browser context');
+        assert.ok(src.includes("send('Target.disposeBrowserContext'"), 'old contexts must be disposed');
+        assert.ok(/if \(RELOAD_MS\) \{\s*for \(const t of otherPages\)/.test(src), 'preroll mode must close pages already open');
+        assert.ok(src.includes('entries.push({ startedDateTime: info.startedDateTime, _load: info.load,'), 'playlists must carry their load');
+        assert.ok(src.includes("if (!allBreaks && !RELOAD_MS && adsSeenAt"), 'preroll mode must not stop at the first break');
     });
 
     // --inject must hand the page JavaScript. A uBlock resource's first line is its resource
@@ -2616,6 +3330,40 @@ check('tool: capturedAt is the capture date, not the date the tool ran', () => {
         const out = (r.stderr || '') + (r.stdout || '');
         assert.ok(!/is not defined|TypeError|SyntaxError/.test(out), 'the CLI died before connecting: ' + out.trim());
         assert.ok(/ECONNREFUSED/.test(out), 'expected a refused connection, got: ' + out.trim());
+    });
+
+    check('tool: preroll mode recognises a client-side ad request by host, as vaft does', () => {
+        const { csaiAdRequestKind } = require('../tools/capture-har.js');
+        assert.strictEqual(csaiAdRequestKind('https://edge.ads.twitch.tv/ads?bp=midroll&x=1'), 'midroll');
+        assert.strictEqual(csaiAdRequestKind('https://edge.ads.twitch.tv/ads?bp=preroll'), 'preroll');
+        assert.strictEqual(csaiAdRequestKind('https://EDGE.ADS.TWITCH.TV/ads'), 'unknown');
+        assert.strictEqual(csaiAdRequestKind('https://x.edge.ads.twitch.tv/ads?bp=midroll'), 'midroll');
+        for (const no of ['https://example.com/t?r=edge.ads.twitch.tv', 'https://edge.ads.twitch.tv.evil.example/ads',
+                          'https://edge.ads.twitch.tv/ads?bp=midroll&afmt=DIRECTORY_BANNER', 'not a url', '']) {
+            assert.strictEqual(csaiAdRequestKind(no), null, no);
+        }
+        // One host rule, not two: the tool's pattern must stay vaft's.
+        const tool = read('tools/capture-har.js').match(/const CsaiAdHost = (\/.*\/);/);
+        const vaft = read('vaft/vaft.user.js').match(/const CsaiAdHost = (\/.*\/);/);
+        assert.ok(tool && vaft && tool[1] === vaft[1], 'capture-har.js and vaft disagree on the ad host');
+        assert.ok(/const repeat = kind && m\.params\.request\.url === lastCsaiUrl && Date\.now\(\) - lastCsaiAt < 5000;/.test(read('tools/capture-har.js')),
+            'a request seen by both the page and the service worker must count once');
+        assert.ok(read('tools/capture-har.js').includes("t.type === 'page' && /^https?:/.test(t.url || '')"), 'only website pages count as already open');
+        assert.ok(read('tools/capture-har.js').includes('shouldReload(Date.now(), lastLoadAt, lastAdAt, deadline, RELOAD_MS, lastCsaiAt)'),
+            'the loop must pass the client-side ad time');
+    });
+
+    // An unreadable or too-short interval must fail before connecting, not quietly run without
+    // reloading: NaN is falsy, so a truthiness check turned preroll mode off for --reload-every=abc.
+    check('tool: a bad --reload-every is refused rather than silently ignored', () => {
+        for (const bad of ['--reload-every=abc', '--reload-every=20s']) {
+            const r = require('child_process').spawnSync(process.execPath,
+                [require('path').join(require('./extract.js').ROOT, 'tools/capture-har.js'), 'somechannel', '--time=2s', '--port', '1', bad],
+                { encoding: 'utf8', timeout: 15000 });
+            const out = (r.stderr || '') + (r.stdout || '');
+            assert.strictEqual(r.status, 1, bad + ': expected exit 1, got ' + r.status + ': ' + out.trim());
+            assert.ok(/--reload-every needs at least 45s/.test(out), bad + ': ' + out.trim());
+        }
     });
 
     check('tool: an oversized HAR is refused with guidance, not a V8 error', () => {
@@ -3014,7 +3762,8 @@ function realLongMarker() {
 // Every fixture, swept. New captures land here without anyone writing a new test, and the
 // invariants that matter are checked on all of them: nothing sensitive, a contiguous sequence,
 // and -- the finding this sweep makes executable -- exactly ONE ad marked per pod, whatever the
-// pod declares. Six channels, pods of 1/1/2/4/5/5, not one of them discloses position 1.
+// pod declares. Six channels, pods of 1/1/2/4/5/5, not one of them discloses position 1; that is
+// truncation, and the WHOLE_POD fixtures (which do disclose every position) are checked instead.
 function allFixtures() {
     console.log('--- every fixture in tests/fixtures/ ---');
     const fs = require('fs');
@@ -3074,7 +3823,30 @@ function allFixtures() {
         // So Twitch discloses each ad as it starts, and a fixture that spanned a whole pod would
         // show several. If this check fails, such a fixture has landed -- update it rather than
         // treating the extra ads as wrong.
-        check(name + ': this truncated capture shows only the ad that was playing', () => {
+        if (WHOLE_POD.includes(name)) {
+            check(name + ': the whole pod is disclosed, one position per ad, chained end to start', () => {
+                const ads = new Map();   // START-DATE -> { pos, durMs }
+                for (const poll of fx.mediaPolls) {
+                    for (const line of poll.split('\n')) {
+                        if (!line.includes('CLASS="twitch-stitched-ad"')) { continue; }
+                        const st = (line.match(/START-DATE="([^"]+)"/) || [])[1];
+                        const pos = Number((line.match(/POD-POSITION="(\d+)"/) || [])[1]);
+                        const nanos = Number((line.match(/ID="stitched-ad-\d+-(\d+)"/) || [])[1]);
+                        ads.set(st, { pos: pos, durMs: nanos / 1e6 });
+                    }
+                }
+                const podLen = Number((fx.mediaPolls.join('\n').match(/POD-LENGTH="(\d+)"/) || [])[1]);
+                const rows = [...ads.entries()].sort((a, b) => Date.parse(a[0]) - Date.parse(b[0]));
+                assert.deepStrictEqual(rows.map((r) => r[1].pos), [...Array(podLen).keys()],
+                    'expected positions 0..' + (podLen - 1) + ' once each');
+                for (let i = 1; i < rows.length; i++) {
+                    // The ID carries the duration in nanoseconds; START-DATE is millisecond-precision.
+                    const prevEnd = Date.parse(rows[i - 1][0]) + rows[i - 1][1].durMs;
+                    assert.ok(Math.abs(Date.parse(rows[i][0]) - prevEnd) < 1,
+                        'ad ' + i + ' does not start where ad ' + (i - 1) + ' ends');
+                }
+            });
+        } else check(name + ': this truncated capture shows only the ad that was playing', () => {
             const starts = new Set();
             for (const poll of ads) {
                 const d = win(poll);
@@ -3192,7 +3964,7 @@ function allFixtures() {
         const epochs = new Set();
         const positions = new Set();
         const creatives = new Set();
-        for (const name of names) {
+        for (const name of names.filter((n) => !WHOLE_POD.includes(n))) {
             const fx = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
             const all = fx.mediaPolls.join('\n');
             for (const m of all.matchAll(/ID="stitched-ad-(\d+)-/g)) { epochs.add(name + ':' + m[1]); }
@@ -3208,7 +3980,7 @@ function allFixtures() {
           + 'pod looks like: ' + [...positions].join(',') + ' -- widen this, do not revert it');
         assert.strictEqual(epochs.size, names.filter((n) => {
             const fx = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8'));
-            return fx.mediaPolls.some((t) => t.includes('twitch-stitched-ad'));
+            return !WHOLE_POD.includes(n) && fx.mediaPolls.some((t) => t.includes('twitch-stitched-ad'));
         }).length, 'more than one ad epoch in some fixture: ' + [...epochs].join(' '));
     });
 
@@ -3222,13 +3994,14 @@ function allFixtures() {
             const podLen = Number((ads[0].match(/X-TV-TWITCH-AD-POD-LENGTH="(\d+)"/) || [])[1]);
             if (!Number.isFinite(podSec) || podLen < 2) { continue; }
             const segs = new Set();
+            const whole = WHOLE_POD.includes(name);
             for (const poll of ads) {
                 const lines = poll.split('\n');
                 for (let i = 0; i < lines.length - 1; i++) {
                     if (lines[i].startsWith('#EXTINF') && !lines[i].includes(',live')) { segs.add(lines[i + 1]); }
                 }
             }
-            rows.push({ name: name, podSec: podSec, mediaSec: segs.size * 2 });
+            rows.push({ name: name, podSec: podSec, mediaSec: segs.size * 2, whole: whole });
         }
         assert.ok(rows.length >= 3, 'expected several multi-ad pods, got ' + rows.length);
         // This is the caveat on measuring the tail against the pod end: POD-FILLED-DURATION is the
@@ -3237,7 +4010,14 @@ function allFixtures() {
         // pod-end arithmetic end to end, and their large negative tails follow from that rather
         // than from a bug. A logged-in session's break duration does track the full pod (field
         // logs: 74.3/83.8/67.8s for pods of 3/2/2), which is why the reference is still right.
-        for (const r of rows) {
+        // A whole-pod capture is the convergence this message predicts: every ad stitched, so the
+        // stitched media covers the declared pod (FILLED-DURATION floors each ad to whole seconds,
+        // and the count here rounds each short final segment up to 2s, so media >= pod).
+        for (const r of rows.filter((x) => x.whole)) {
+            assert.ok(r.mediaSec >= r.podSec && r.mediaSec <= r.podSec + 8,
+                r.name + ': a whole pod should stitch about its declared ' + r.podSec + 's, got ' + r.mediaSec + 's');
+        }
+        for (const r of rows.filter((x) => !x.whole)) {
             assert.ok(r.podSec > r.mediaSec * 2,
                 r.name + ': the declared pod (' + r.podSec + 's) no longer dwarfs the stitched ad '
               + 'media (' + r.mediaSec + 's). If these have converged, an anonymous capture now '
@@ -3643,9 +4423,11 @@ function liveMarkerBreakEnd() {
                 'the clean-native snapshot must key on the raw marker test');
         });
     }
-    const fns = load([extractFunction(VAFT[0], 'getDeclaredAdWindow'), extractFunction(VAFT[0], 'getLiveMarkerAdOver')],
-                     ['getDeclaredAdWindow', 'getLiveMarkerAdOver'], QUIET);
+    const fns = load([extractFunction(VAFT[0], 'getDeclaredAdWindow'), extractFunction(VAFT[0], 'getLiveMarkerAdOver'),
+                      extractFunction(VAFT[0], 'getHeldAdSegmentUrls')],
+                     ['getDeclaredAdWindow', 'getLiveMarkerAdOver', 'getHeldAdSegmentUrls'], QUIET);
     const over = fns.getLiveMarkerAdOver;
+    const heldUrls = fns.getHeldAdSegmentUrls;
     const ad = (start, dur) => '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="'
         + start + '",DURATION=' + dur + ',X-TV-TWITCH-AD-POD-POSITION="0"';
     const live = (start) => '#EXT-X-DATERANGE:ID="source-1",CLASS="twitch-stream-source",START-DATE="'
@@ -3672,33 +4454,59 @@ function liveMarkerBreakEnd() {
         const end = src.indexOf(endMark, start);
         assert.ok(start > 0 && end > start, 'decision block not found in processM3U8');
         return new Function('textStr', 'streamInfo', 'LiveMarkerBreakEnd', 'hasAdTags', 'SimulatedAdsDepth',
-            'getLiveMarkerAdOver', 'AdSegmentCache', 'console', src.slice(start, end + endMark.length) + '\nreturn haveAdTags;');
+            'getLiveMarkerAdOver', 'getHeldAdSegmentUrls', 'AdSegmentCache', 'console',
+            src.slice(start, end + endMark.length) + '\nreturn { haveAdTags, rawAdTags };');
+    };
+    // The shipped clean-poll count, sliced out of processM3U8's clean branch: a poll whose marker
+    // has aged out but whose ad segments remain is cached and not counted.
+    const countClean = (src) => {
+        const start = src.indexOf('const heldAdUrls = rawAdTags ? [] : getHeldAdSegmentUrls(textStr);');
+        const endMark = 'streamInfo.CleanPlaylistCount++;\n            }';
+        const end = src.indexOf(endMark, start);
+        assert.ok(start > 0 && end > start, 'clean-poll count not found in processM3U8');
+        return new Function('textStr', 'streamInfo', 'rawAdTags', 'getHeldAdSegmentUrls', 'AdSegmentCache', 'console',
+            src.slice(start, end + endMark.length));
     };
     // hasAdTags fires on exactly the polls containing twitch-stitched-ad (CLAUDE.md, 4,664 polls).
     // The model: a break starts on an ad-tagged poll and ends on the 3rd consecutive clean one.
     const simulate = (file, polls, flag) => {
-        const run = decide(read(file));
-        const cache = new Map(), logs = [], si = { LiveMarkerCleanPolls: 0 };
-        let showing = false, clean = 0, starts = 0, endAt = -1, firstCountedClean = -1;
+        const src = read(file);
+        const run = decide(src), count = countClean(src);
+        const cache = new Map(), logs = [], si = { LiveMarkerCleanPolls: 0, CleanPlaylistCount: 0 };
+        const log = { log: (m) => logs.push(String(m)) };
+        let showing = false, starts = 0, endAt = -1, firstCountedClean = -1, heldPolls = 0, heldRun = 0, maxHeldRun = 0, uncachedServed = 0;
         polls.forEach((t, i) => {
             const raw = t.includes('twitch-stitched-ad');
-            const h = run(t, si, flag, (x) => x.includes('twitch-stitched-ad'), 0, over, cache, { log: (m) => logs.push(String(m)) });
+            const d = run(t, si, flag, (x) => x.includes('twitch-stitched-ad'), 0, over, heldUrls, cache, log);
+            const h = d.haveAdTags;
             if (raw && !h && firstCountedClean < 0) { firstCountedClean = i; }
-            if (h) { clean = 0; if (!showing) { showing = true; starts++; } }
-            else if (showing && ++clean >= 3) { showing = false; clean = 0; endAt = i; }
+            if (h) { si.CleanPlaylistCount = 0; if (!showing) { showing = true; starts++; } }
+            else if (showing) {
+                const before = si.CleanPlaylistCount;
+                count(t, si, d.rawAdTags, heldUrls, cache, log);
+                if (si.CleanPlaylistCount === before) { heldPolls++; heldRun++; } else { heldRun = 0; }
+                maxHeldRun = Math.max(maxHeldRun, heldRun);
+                if (si.CleanPlaylistCount >= 3) { showing = false; si.CleanPlaylistCount = 0; endAt = i; }
+            }
+            // Any poll not on the ad path reaches the player as this playlist, unmodified -- during
+            // the break's clean polls, and after it ends (with the flag, while the held block remains).
+            if (!h && heldUrls(t).some((u) => !cache.has(u))) { uncachedServed++; }
         });
-        return { starts, endAt, cache, logs, firstCountedClean };
+        return { starts, endAt, cache, logs, firstCountedClean, heldPolls, maxHeldRun, uncachedServed };
     };
     // fixture -> [break-end poll without the flag, with it]
     const cases = {
         'midroll-complete30-2026-12-02.json': [38, 25],
-        'midroll-fulltail-2026-12-02.json': [24, 15],
+        'midroll-fulltail-2026-12-02.json': [25, 15],// poll 22 holds 2 ad segments after its marker aged out
         'midroll-longmarker-2026-12-01.json': [-1, 20],// the capture ends before the markers age out
+        'midroll-2adpod-2026-12-03.json': [39, 27],// whole 2-ad pod: 12 polls (~24s) sooner
+        'midroll-rotation-2026-12-03.json': [44, 32],
+        'midroll-warn-2026-12-03.json': [60, 44],// whole 2-ad pod, logged out: 16 polls (~32s) sooner
     };
     for (const [name, [offEnd, onEnd]] of Object.entries(cases)) {
-        const polls = require('./fixtures/' + name).mediaPolls;
         for (const file of VAFT) {
             check(file + ': ' + name + ' ends at poll ' + onEnd + ' with the flag, ' + offEnd + ' without, and opens one break', () => {
+                const polls = require('./fixtures/' + name).mediaPolls;
                 const off = simulate(file, polls, false);
                 const on = simulate(file, polls, true);
                 assert.strictEqual(off.starts, 1);
@@ -3718,6 +4526,46 @@ function liveMarkerBreakEnd() {
             });
         }
     }
+    // Twitch can drop an ad's marker while some of its segments remain, so on the age-out exit they
+    // can outlive it (midroll-fulltail poll 22: 2 DCM segments, no marker). hasAdTags calls
+    // that poll clean. It must not count toward ending the break, and its ad segments must be
+    // cached, because on the backup path nothing stripped the primary and the player is handed it.
+    check('helper: getHeldAdSegmentUrls returns exactly the segments not labelled live', () => {
+        const fx = require('./fixtures/midroll-fulltail-2026-12-02.json');
+        const urls = heldUrls(fx.mediaPolls[22]);
+        assert.strictEqual(urls.length, 2);
+        assert.ok(!fx.mediaPolls[22].includes('twitch-stitched-ad'), 'poll 22 should have lost its marker');
+        assert.deepStrictEqual(heldUrls(segs('live', 5).join('\n')), []);
+        assert.deepStrictEqual(heldUrls(segs('live', 2).concat(segs('DCM', 1)).join('\n')), ['https://x.invalid/DCM0.ts']);
+        const fs = require('fs'), path = require('path');
+        for (const name of fs.readdirSync(path.join(__dirname, 'fixtures'))) {
+            for (const t of require('./fixtures/' + name).mediaPolls) {
+                const n = t.split('\n').filter((l) => l.startsWith('#EXTINF') && !l.includes(',live')).length;
+                assert.strictEqual(heldUrls(t).length, n, name);
+            }
+        }
+    });
+    for (const file of VAFT) {
+        check(file + ': on every fixture a break never ends, or hands over, while ad segments remain', () => {
+            const fs = require('fs'), path = require('path');
+            let held = 0;
+            for (const name of fs.readdirSync(path.join(__dirname, 'fixtures'))) {
+                const polls = require('./fixtures/' + name).mediaPolls;
+                for (const flag of [false, true]) {
+                    const r = simulate(file, polls, flag);
+                    if (r.endAt >= 0) {
+                        assert.deepStrictEqual(heldUrls(polls[r.endAt]).filter((u) => !r.cache.has(u)), [],
+                            name + (flag ? ' (flag)' : '') + ': break ended on uncached ad segments');
+                    }
+                    assert.strictEqual(r.uncachedServed, 0, name + (flag ? ' (flag)' : '') + ': uncached ad segments handed to the player');
+                    // The 12s slow path is not modelled; it cannot have decided first while held runs stay short.
+                    assert.ok(r.maxHeldRun < 6, name + ': ' + r.maxHeldRun + ' held polls in a row');
+                    if (!flag) { held += r.heldPolls; }
+                }
+            }
+            assert.ok(held >= 1, 'no fixture exercised a held poll');
+        });
+    }
 }
 
 function liveResumeMarker() {
@@ -3729,7 +4577,14 @@ function liveResumeMarker() {
         'midroll-complete30-2026-12-02.json': 16,
         'midroll-fulltail-2026-12-02.json': 13,
         'midroll-longmarker-2026-12-01.json': 21,
+        'midroll-2adpod-2026-12-03.json': 16,
+        'midroll-rotation-2026-12-03.json': 16,
+        'midroll-warn-2026-12-03.json': 21,
     };
+    // DURATION is printed to the millisecond and rounds: the 2-ad pod's second ad is 6.240999997s
+    // (its ID carries nanoseconds) but reads DURATION=6.241, so the computed end lands 1ms after
+    // the live marker that Twitch places at the true end. Equal "to the millisecond" means within 1.
+    const sameMs = (a, b) => Math.abs(a - b) <= 1;
     // The shipped per-poll update, sliced out of processM3U8 by its own boundaries and run as is.
     const updateBlock = (src) => {
         const start = src.indexOf('const liveResume = declaredNow.liveResumeMs || 0;');
@@ -3743,21 +4598,22 @@ function liveResumeMarker() {
             const fx = require('./fixtures/' + name);
             const first = fx.mediaPolls.map((t) => win(t)).find((d) => d.liveResumeMs > 0);
             assert.ok(first, 'no poll carried a live-resume marker');
-            assert.strictEqual(first.liveResumeMs, first.endMs);
+            assert.ok(sameMs(first.liveResumeMs, first.endMs),
+                'live marker ' + first.liveResumeMs + ' vs declared end ' + first.endMs);
         });
         check(name + ': ' + expected + ' ad-marked polls follow the live marker', () => {
             const fx = require('./fixtures/' + name);
             const run = updateBlock(read(VAFT[0]));
             const si = { AdLiveResumeAt: 0, AdPollsAfterLiveResume: 0 };
-            let firstEnd = 0;
+            let firstLive = 0;
             for (const t of fx.mediaPolls) {
                 if (!t.includes('twitch-stitched-ad')) { continue; }
                 const d = win(t);
-                if (d.liveResumeMs > 0 && !firstEnd) { firstEnd = d.endMs; }
+                if (d.liveResumeMs > 0 && !firstLive) { firstLive = d.liveResumeMs; }
                 run(si, d);
             }
             assert.strictEqual(si.AdPollsAfterLiveResume, expected);
-            assert.strictEqual(si.AdLiveResumeAt, firstEnd);
+            assert.strictEqual(si.AdLiveResumeAt, firstLive);
         });
     }
     check('no fixture reports a live return before its ad has ended', () => {
@@ -3766,7 +4622,7 @@ function liveResumeMarker() {
             const fx = require('./fixtures/' + name);
             for (const t of fx.mediaPolls || []) {
                 const d = win(t);
-                if (d.liveResumeMs > 0) { assert.ok(d.liveResumeMs >= d.endMs, name + ': live before the ad end'); }
+                if (d.liveResumeMs > 0) { assert.ok(d.liveResumeMs >= d.endMs - 1, name + ': live before the ad end'); }
             }
         }
     });
@@ -3962,6 +4818,24 @@ function stripFetchHook() {
         const t = build();
         assert.strictEqual(t.hook(new Request(GQL, { method: 'POST', body: pat('embed') })), 'real');
     });
+    // strip 1.15: the picture-by-picture mini player's stream carries its own ad pod and strip
+    // never strips it (its master is skipped), so its token request is emptied, as vaft does.
+    check('strip: a picture-by-picture token request is emptied, with or without a forced player type', () => {
+        for (const player of ['site', '']) {
+            const t = build({ player });
+            const init = { body: pat('picture-by-picture') };
+            assert.strictEqual(t.hook(GQL, init), 'real');
+            assert.strictEqual(init.body, '', 'picture-by-picture token left intact (player ' + JSON.stringify(player) + ')');
+        }
+        // The main player's request is untouched apart from the existing playerType rewrite.
+        const main = { body: pat('site') };
+        build({ player: '' }).hook(GQL, main);
+        assert.strictEqual(JSON.parse(main.body).variables.playerType, 'site');
+        // Off the real endpoint nothing is emptied.
+        const off = { body: pat('picture-by-picture') };
+        build().hook('https://example.com/gql', off);
+        assert.strictEqual(JSON.parse(off.body).variables.playerType, 'picture-by-picture');
+    });
     check('strip: no URL substring test decides what is Twitch GQL', () => {
         assert.ok(!/\.includes\('gql'\)/.test(read(FILE)));
     });
@@ -4056,6 +4930,34 @@ async function braveFixRetryHeaders() {
     }
 }
 
+// The two brave-fix variants share window.twitchBraveFixVersion so that running both leaves one
+// instance; that only holds while their numbers match. Bumping one alone let the other start too.
+check('twitch-brave-fix: both variants carry the same internal version', () => {
+    const v = (f) => (read(f).match(/const ourVersion = (\d+);/) || [])[1];
+    const u = v('vaft/twitch-brave-fix.user.js');
+    assert.ok(u, 'userscript version found');
+    assert.strictEqual(v('vaft/twitch-brave-fix-ublock-origin.js'), u);
+});
+
+// The userscript's retry-failure fallback (ported from rrro0orrr 6264e0f): the original response
+// comes back as itself, url intact and body unread, rather than a rebuilt copy without them.
+async function braveFixRetryFailure() {
+    const UFILE = 'vaft/twitch-brave-fix.user.js';
+    const { maybeRetryOnErrors } = load([extractFunction(UFILE, 'maybeRetryOnErrors')], ['maybeRetryOnErrors'],
+        QUIET + '\nconst gmRetry = async () => { throw new Error("transport failure"); };'
+              + '\nconst gmRespToFetchResp = () => { throw new Error("not reached"); };');
+    const body = '{"errors":[{"message":"failed integrity check"}]}';
+    const original = new Response(body, { status: 200 });
+    Object.defineProperty(original, 'url', { value: 'https://gql.twitch.tv/gql' });
+    const got = await maybeRetryOnErrors('https://gql.twitch.tv/gql', 'POST', {}, original, async () => '{}');
+    const text = await got.text();
+    check(UFILE + ': a failed GM retry returns the original response itself', () => {
+        assert.strictEqual(got, original);
+        assert.strictEqual(got.url, 'https://gql.twitch.tv/gql');
+    });
+    check(UFILE + ': ...with its body still readable', () => assert.strictEqual(text, body));
+}
+
 function csaiHostMatching() {
     console.log('--- CSAI ad host is matched exactly, not by substring ---');
     const ALL = VAFT.concat(['video-swap-new/video-swap-new.user.js',
@@ -4128,7 +5030,9 @@ function csaiHostMatching() {
             // on a non-string. The branch must consume what the helper returned.
             const src = read(file);
             assert.ok(/const csaiUrl = csaiAdRequestUrl\(/.test(src), 'no csaiUrl binding');
-            assert.ok(/csaiType = csaiUrl\.includes\('bp=midroll'\)/.test(src),
+            // vaft classifies through csaiAdType(csaiUrl) since v68.5.63; the others inline it.
+            assert.ok(/csaiType = csaiUrl\.includes\('bp=midroll'\)/.test(src)
+                   || /csaiType = csaiAdType\(csaiUrl\)/.test(src),
                 'csaiType is still derived from the raw argument, which can be a Request');
         });
     }
@@ -4274,19 +5178,33 @@ function breakAnatomy() {
     });
 
     // The truncation, stated as an assertion so a further complete long-ad capture breaks it loudly.
-    // midroll-complete30 is the one capture that spans a whole 30.2s ad (2026-12-02); it is named
+    // midroll-complete30 and midroll-rotation each span a whole 30.2s ad (2026-12-02, 2026-12-03),
+    // and the WHOLE_POD fixtures span every ad of their pod; they are named
     // here so that a SECOND complete capture, or this one being trimmed, both surface.
-    const COMPLETE_LONG_AD = ['midroll-complete30-2026-12-02.json'];
-    check('every 30.2s fixture but the complete one is truncated mid-ad', () => {
+    const COMPLETE_LONG_AD = ['midroll-complete30-2026-12-02.json', 'midroll-rotation-2026-12-03.json', ...WHOLE_POD];
+    check('every 30.2s fixture not named in COMPLETE_LONG_AD is truncated mid-ad', () => {
         const names = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
         let checked = 0, complete = 0;
         for (const name of names) {
             const fx = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
-            const dur = fx.mediaPolls.map(declaredDuration).find((d) => d > 0);
-            if (!dur || dur < 25) { continue; }
+            // Every stitched ad in the window counts, each rounded up to whole segments -- a
+            // whole-pod capture holds all of its ads at once (16 + 4 for 30.241s + 6.241s).
+            // Per line and per attribute, never by attribute order (CLAUDE.md: it is not stable).
+            const durs = new Map();
+            for (const t of fx.mediaPolls) {
+                for (const line of t.split('\n')) {
+                    if (!line.includes('CLASS="twitch-stitched-ad"')) { continue; }
+                    const id = (line.match(/[:,]ID="([^"]+)"/) || [])[1];
+                    const d = Number((line.match(/[:,]DURATION=([0-9.]+)/) || [])[1]);
+                    if (id && d > 0) { durs.set(id, d); }
+                }
+            }
+            // The LONGEST ad decides, not the first: midroll-warn's pod opens with a 20.235s ad.
+            const dur = Math.max(0, ...durs.values());
+            if (dur < 25) { continue; }
             const rows = fx.mediaPolls.map(census);
             const peakAd = Math.max(...rows.map((r) => r.ad));
-            const expected = Math.ceil(dur / rows[0].segSec);
+            const expected = [...durs.values()].reduce((n, d) => n + Math.ceil(d / rows[0].segSec), 0);
             checked++;
             if (COMPLETE_LONG_AD.includes(name)) {
                 complete++;
@@ -4299,6 +5217,147 @@ function breakAnatomy() {
         }
         assert.strictEqual(complete, COMPLETE_LONG_AD.length, 'a named complete fixture is missing');
         assert.ok(checked >= 6, 'expected the long-ad fixtures, checked ' + checked);
+    });
+}
+
+// The second WHOLE multi-ad pod and the first from a logged-out session (warn, 2026-12-03): a
+// 20.235s ad then a 30.241s ad, from an anonymous headless scan. Not a user capture, but committed
+// only after the shipped redaction all the same.
+function realWarn() {
+    console.log('--- real captured whole 2-ad pod, logged out (warn, 2026-12-03) ---');
+    let memo = null;
+    const setup = () => {
+        if (memo) { return memo; }
+        const polls = require('./fixtures/midroll-warn-2026-12-03.json').mediaPolls;
+        const win = load([extractFunction(VAFT[0], 'getDeclaredAdWindow')], ['getDeclaredAdWindow'], QUIET).getDeclaredAdWindow;
+        const seq = (t) => +(t.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1];
+        const adSegs = (t) => t.split('\n').filter((l) => l.startsWith('#EXTINF') && !l.includes(',live')).length;
+        const ads = new Map();
+        for (const t of polls) {
+            for (const line of t.split('\n')) {
+                if (!line.includes('CLASS="twitch-stitched-ad"')) { continue; }
+                const attr = (k) => (line.match(new RegExp('[:,]' + k + '="?([^",]+)')) || [])[1];
+                ads.set(attr('START-DATE'), { pos: +attr('X-TV-TWITCH-AD-POD-POSITION'), dur: +attr('DURATION'),
+                    filled: +attr('X-TV-TWITCH-AD-POD-FILLED-DURATION'), media: +attr('X-TV-TWITCH-AD-AF-ICR-MEDIA-DURATION') });
+            }
+        }
+        memo = { polls, win, seq, adSegs, byPos: [...ads.entries()].sort((a, b) => a[1].pos - b[1].pos) };
+        return memo;
+    };
+    check('warn: FILLED-DURATION is the sum of whole-second media durations at both positions', () => {
+        const { byPos } = setup();
+        assert.deepStrictEqual(byPos.map((r) => r[1].media), [20, 30]);
+        assert.ok(byPos.every((r) => r[1].filled === 50));
+        // ...and the ads chain exactly, the second starting where the first ends.
+        assert.strictEqual(Date.parse(byPos[1][0]) - Date.parse(byPos[0][0]), Math.round(byPos[0][1].dur * 1000));
+    });
+    check('warn: the live marker lands on the last ad\'s declared end', () => {
+        const { polls, win } = setup();
+        const d = win(polls.find((t) => win(t).liveResumeMs > 0));
+        assert.strictEqual(d.liveResumeMs, d.endMs);
+        assert.strictEqual(d.ads, 2);
+    });
+    check('warn: a twitch-maf-ad WITH SDA attributes shares every marked poll with the stitched ad', () => {
+        const { polls } = setup();
+        const marked = polls.filter((t) => t.includes('twitch-stitched-ad'));
+        assert.ok(marked.length > 0 && marked.every((t) => t.includes('CLASS="twitch-maf-ad"')));
+        assert.ok(marked.every((t) => /X-TTV-MAF-AD-SDA-SEQUENCE-LENGTH="/.test(t)));
+    });
+    // Four whole captures, one rule nothing reads yet: the release step is the held ad segments
+    // plus one. Asserted so a fifth capture that breaks it surfaces.
+    check('whole captures: the held block is released in one step of (ad segments + 1)', () => {
+        const { seq, adSegs } = setup();
+        for (const name of ['midroll-complete30-2026-12-02.json', 'midroll-rotation-2026-12-03.json', ...WHOLE_POD]) {
+            const p = require('./fixtures/' + name).mediaPolls;
+            const last = p.map((t) => t.includes('twitch-stitched-ad')).lastIndexOf(true);
+            const peak = Math.max(...p.map(adSegs));
+            assert.strictEqual(seq(p[last + 1]) - seq(p[last]), peak + 1, name);
+        }
+    });
+}
+
+// A second complete 30s one-ad pod (2026-12-03), and the first capture in which Twitch moved the
+// variant to a new serving assignment mid-break: at one poll every segment URL in the window,
+// ad segments included, was replaced. Like complete30 it is a real user capture, committed only
+// after redaction -- synthetic inputs elsewhere must never borrow from it.
+function realRotation() {
+    console.log('--- real captured break with a mid-break URL rotation (2026-12-03) ---');
+    let memo = null;
+    const setup = () => {
+        if (memo) { return memo; }
+        const fx = require('./fixtures/midroll-rotation-2026-12-03.json');
+        const polls = fx.mediaPolls;
+        const segs = (t) => {
+            const lines = t.split('\n');
+            const out = [];
+            lines.forEach((l, i) => { if (l.startsWith('#EXTINF')) { out.push({ ad: !l.includes(',live'), url: lines[i + 1] }); } });
+            return out;
+        };
+        const assignment = (t) => (t.match(/CLASS="twitch-assignment",START-DATE="([^"]+)"/) || [])[1];
+        const seq = (t) => +(t.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1];
+        const headerLiveSeq = (t) => {
+            const cut = t.indexOf('#EXT-X-DATERANGE');
+            const m = (cut === -1 ? t : t.slice(0, cut)).match(/#EXT-X-TWITCH-LIVE-SEQUENCE:(\d+)/);
+            return m ? +m[1] : null;
+        };
+        // The poll at which no segment URL survives from the one before it.
+        const rot = polls.findIndex((t, i) => i > 0 && segs(t).length > 0
+            && !segs(t).some((s) => segs(polls[i - 1]).some((p) => p.url === s.url)));
+        memo = { fx, polls, segs, assignment, seq, headerLiveSeq, rot };
+        return memo;
+    };
+
+    check('rotation: every segment URL changes at one poll inside the break, ad segments included', () => {
+        const { polls, segs, assignment, rot } = setup();
+        assert.ok(rot > 0, 'no rotation found');
+        assert.ok(polls[rot - 1].includes('twitch-stitched-ad') && polls[rot].includes('twitch-stitched-ad'));
+        // Same creative and same window shape on both sides: only the URLs moved.
+        assert.deepStrictEqual(segs(polls[rot]).map((s) => s.ad), segs(polls[rot - 1]).map((s) => s.ad));
+        assert.ok(segs(polls[rot]).filter((s) => s.ad).length > 0);
+        // ...because the serving assignment changed.
+        assert.notStrictEqual(assignment(polls[rot]), assignment(polls[rot - 1]));
+        // It is the only such poll in the capture.
+        assert.strictEqual(polls.filter((t, i) => i > 0 && segs(t).length > 0
+            && !segs(t).some((s) => segs(polls[i - 1]).some((p) => p.url === s.url))).length, 1);
+    });
+
+    check('rotation: the strip path caches the replacement ad URLs and leaks nothing across the switch', () => {
+        const { fx, polls, segs, rot } = setup();
+        assert.ok(rot > 0, 'no rotation found');
+        const w = workerScope();
+        const si = w.streamInfo();
+        let leaked = 0;
+        polls.forEach((t, i) => {
+            if (!w.hasAdTags(t)) { return; }
+            const out = w.stripAdSegments(t, false, si).split('\n');
+            for (let k = 0; k < out.length - 1; k++) {
+                if (out[k].startsWith('#EXTINF') && !out[k].includes(',live') && !w.cache.has(out[k + 1])) { leaked++; }
+            }
+            if (i === rot) {
+                // Nothing cached before the switch could have matched these.
+                assert.ok(segs(t).filter((s) => s.ad).every((s) => w.cache.has(s.url)));
+            }
+        });
+        assert.strictEqual(leaked, fx.expect.leakedAdSegments);
+    });
+
+    check('rotation: a complete one-ad pod, held then released in one +17 step, live sequence trailing by 1', () => {
+        const { polls, segs, seq, headerLiveSeq } = setup();
+        assert.strictEqual(Math.max(...polls.map((t) => segs(t).filter((s) => s.ad).length)), 16);
+        const marker = polls.findIndex((t) => t.includes('twitch-stitched-ad'));
+        assert.strictEqual(segs(polls[marker]).filter((s) => s.ad).length, 0, 'marker should precede the first ad segment');
+        const lastAd = polls.map((t) => t.includes('twitch-stitched-ad')).lastIndexOf(true);
+        assert.strictEqual(seq(polls[lastAd + 1]) - seq(polls[lastAd]), 17);
+        assert.ok(polls.slice(0, lastAd + 1).some((t) => headerLiveSeq(t) === null));
+        assert.strictEqual(seq(polls[lastAd + 1]) - headerLiveSeq(polls[lastAd + 1]), 1);
+    });
+
+    check('rotation: a twitch-maf-ad can share a poll with the stitched ad, and need not carry SDA attributes', () => {
+        const { polls } = setup();
+        // Recorded because CLAUDE.md's SDA reading of maf-ad rested on three scans where neither held.
+        const both = polls.filter((t) => t.includes('CLASS="twitch-maf-ad"') && t.includes('twitch-stitched-ad'));
+        assert.ok(both.length > 0);
+        assert.ok(polls.every((t) => !/X-TTV-MAF-AD-SDA-/.test(t)));
     });
 }
 
@@ -4381,6 +5440,168 @@ function realComplete30() {
         }
         assert.strictEqual(leaked, fx.expect.leakedAdSegments);
     });
+}
+
+// The first WHOLE multi-ad pod captured contiguously (2026-12-03): a 30.241s ad then a 6.241s ad,
+// both stitched, from the marker to the release. Like complete30 it is a real user capture,
+// committed only after redaction -- synthetic inputs elsewhere must never borrow from it.
+function realTwoAdPod() {
+    console.log('--- real captured whole 2-ad pod (2026-12-03) ---');
+    // Everything that can throw (the require, the parse) runs inside check(), built once.
+    let memo = null;
+    const setup = () => {
+        if (memo) { return memo; }
+        const fx = require('./fixtures/midroll-2adpod-2026-12-03.json');
+        const polls = fx.mediaPolls;
+        const win = load([extractFunction(VAFT[0], 'getDeclaredAdWindow')],
+                         ['getDeclaredAdWindow'], QUIET).getDeclaredAdWindow;
+        const seq = (t) => +(t.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1];
+        const headerLiveSeq = (t) => {
+            const cut = t.indexOf('#EXT-X-DATERANGE');
+            const head = cut === -1 ? t : t.slice(0, cut);
+            const m = head.match(/#EXT-X-TWITCH-LIVE-SEQUENCE:(\d+)/);
+            return m ? +m[1] : null;
+        };
+        const count = (t) => {
+            let live = 0, ad = 0;
+            for (const l of t.split('\n')) {
+                if (!l.startsWith('#EXTINF')) { continue; }
+                if (l.includes(',live')) { live++; } else { ad++; }
+            }
+            return { live, ad };
+        };
+        // Every stitched-ad DATERANGE in the capture, keyed by its START-DATE.
+        const ads = new Map();
+        for (const t of polls) {
+            for (const line of t.split('\n')) {
+                if (!line.includes('CLASS="twitch-stitched-ad"')) { continue; }
+                const attr = (k) => (line.match(new RegExp('[:,]' + k + '="?([^",]+)')) || [])[1];
+                ads.set(attr('START-DATE'), {
+                    pos: +attr('X-TV-TWITCH-AD-POD-POSITION'),
+                    filled: +attr('X-TV-TWITCH-AD-POD-FILLED-DURATION'),
+                    media: +attr('X-TV-TWITCH-AD-AF-ICR-MEDIA-DURATION'),
+                    nanos: +(line.match(/ID="stitched-ad-\d+-(\d+)"/) || [])[1],
+                });
+            }
+        }
+        const byPos = [...ads.entries()].sort((a, b) => a[1].pos - b[1].pos);
+        memo = { polls, win, seq, headerLiveSeq, count, byPos };
+        return memo;
+    };
+
+    check('2adpod: FILLED-DURATION is the sum of the ads\' whole-second media durations', () => {
+        const { polls, win, seq, headerLiveSeq, count, byPos } = setup();
+        assert.strictEqual(byPos.length, 2);
+        assert.deepStrictEqual(byPos.map((r) => r[1].media), [30, 6]);
+        const sum = byPos.reduce((n, r) => n + r[1].media, 0);
+        for (const [, a] of byPos) {
+            // Position 1 carries the same pod length: the first fixture to show a later position
+            // has it at all, which getDeclaredAdWindow deliberately does not rely on.
+            assert.strictEqual(a.filled, sum, 'position ' + a.pos + ' disagrees on FILLED-DURATION');
+        }
+    });
+
+    check('2adpod: Twitch\'s live marker sits at the last ad\'s true end, to the millisecond', () => {
+        const { polls, win, seq, headerLiveSeq, count, byPos } = setup();
+        const [lastStart, last] = byPos[byPos.length - 1];
+        // Whole milliseconds first: at ~1.8e12ms a double cannot hold 6240.999997ms of fraction,
+        // and adding it as a float rounds the end up to the next millisecond.
+        const trueEndMs = Date.parse(lastStart) + Math.floor(last.nanos / 1e6);
+        const d = win(polls.find((t) => win(t).liveResumeMs > 0));
+        assert.strictEqual(d.liveResumeMs, trueEndMs);
+        // ...while the end computed from the printed DURATION rounds 1ms late, which is why the
+        // live-marker checks compare within 1ms.
+        assert.strictEqual(d.endMs - d.liveResumeMs, 1);
+    });
+
+    check('2adpod: getDeclaredAdWindow tracks the pod as Twitch discloses it', () => {
+        const { polls, win, seq, headerLiveSeq, count, byPos } = setup();
+        const rows = polls.map(win);
+        const firstMarked = rows.findIndex((r) => r.ads > 0);
+        const firstBoth = rows.findIndex((r) => r.ads === 2);
+        // One ad disclosed for the whole first ad, both from the poll the second one starts.
+        assert.ok(firstMarked > 0 && firstBoth > firstMarked);
+        assert.ok(rows.slice(firstMarked, firstBoth).every((r) => r.ads === 1));
+        // The pod end comes from position 0 and FILLED-DURATION, so it sits under the true end by
+        // the pod's floored fractions (0.241 + 0.241s): a whole pod still needs the declared ads
+        // for the exact end, which the per-poll endMs refresh supplies.
+        const last = rows[firstBoth];
+        assert.strictEqual(last.podSeconds, 36);
+        assert.ok(last.endMs > last.podEndMs && last.endMs - last.podEndMs < 1000);
+        // No live marker until the last ad has been announced and ended.
+        assert.ok(rows.slice(0, firstBoth).every((r) => r.liveResumeMs === 0));
+    });
+
+    check('2adpod: the window holds both ads whole, then releases them in one step', () => {
+        const { polls, win, seq, headerLiveSeq, count, byPos } = setup();
+        const rows = polls.map(count);
+        assert.strictEqual(Math.max(...rows.map((r) => r.ad)), 16 + 4);
+        const marker = polls.findIndex((t) => t.includes('twitch-stitched-ad'));
+        assert.strictEqual(rows[marker].ad, 0, 'the marker should land a poll before the first ad segment');
+        const lastAd = polls.map((t) => t.includes('twitch-stitched-ad')).lastIndexOf(true);
+        const frozen = polls.slice(0, lastAd + 1).filter((t) => seq(t) === seq(polls[lastAd])).length;
+        assert.ok(frozen >= 15, 'MEDIA-SEQUENCE held for ' + frozen + ' polls');
+        assert.strictEqual(seq(polls[lastAd + 1]) - seq(polls[lastAd]), 21);
+        assert.strictEqual(rows[lastAd + 1].ad, 0);
+    });
+
+    check('2adpod: TWITCH-LIVE-SEQUENCE leaves the header during the hold and trails by 2 after', () => {
+        const { polls, win, seq, headerLiveSeq, count, byPos } = setup();
+        // complete30 and rotation (one ad each) trail by 1 afterwards. Whether the lag equals the
+        // ad count is a hypothesis from four captures, not a rule -- nothing reads this field.
+        const lastAd = polls.map((t) => t.includes('twitch-stitched-ad')).lastIndexOf(true);
+        assert.ok(polls.slice(0, lastAd + 1).some((t) => headerLiveSeq(t) === null));
+        const after = polls[lastAd + 1];
+        assert.strictEqual(seq(after) - headerLiveSeq(after), 2);
+    });
+}
+
+// The end-of-break tail note, run as shipped. Values are the 2-ad pod fixture's own
+// (midroll-2adpod-2026-12-03): pod end from FILLED-DURATION 04:03:15.524, the last marked ad's end
+// 04:03:16.006, the live marker 04:03:16.005, detection edge 04:02:35.524, break-end edge
+// 04:03:50.005. The field log for that break read 'tail: 34.5s ... (detected 40.0s before it'.
+function tailReferenceEnd() {
+    console.log('--- the tail is measured from the exact end once every pod ad is marked ---');
+    const T = (hms) => Date.parse('2026-12-03T04:' + hms + 'Z');
+    const block = (src) => {
+        const start = src.indexOf("let tailNote = '';");
+        const end = src.indexOf("console.log('[AD DEBUG] Finished blocking ads", start);
+        assert.ok(start > 0 && end > start, 'tail-note block not found');
+        return new Function('streamInfo', 'textStr', 'getPlaylistEdgeMs',
+                            src.slice(start, end) + '\nreturn tailNote;');
+    };
+    const si = (over) => Object.assign({
+        AdDeclaredEndAt: T('03:16.006'), AdPodEndAt: T('03:15.524'), PodLength: 2,
+        AdDeclaredStarts: new Set(['a', 'b']), AdDetectEdgeAt: T('02:35.524'),
+        AdLiveResumeAt: T('03:16.005'), AdPollsAfterLiveResume: 16,
+    }, over);
+    const edge = () => T('03:50.005');
+    for (const file of VAFT) {
+        check(file + ': a fully marked pod is measured from its last ad\'s end', () => {
+            const note = block(read(file))(si({}), '', edge);
+            assert.ok(note.includes('tail: 34.0s past declared pod end'), note);
+            assert.ok(note.includes('detected 40.5s before it'), note);
+            assert.ok(note.includes('2 of 2 ads marked'), note);
+            // ...so on a fully stitched pod the tail and the live-marker figure agree.
+            assert.ok(note.includes('playlist marked live 34.0s before break end'), note);
+            assert.ok(!note.includes('marked ads alone'), 'no contrast when nothing is unmarked');
+        });
+        check(file + ': a partly marked pod keeps the pod end', () => {
+            const note = block(read(file))(si({ AdDeclaredEndAt: T('03:09.765'), AdDeclaredStarts: new Set(['a']) }), '', edge);
+            assert.ok(note.includes('tail: 34.5s past declared pod end'), note);
+            assert.ok(note.includes('detected 40.0s before it'), note);
+            assert.ok(note.includes('1 of 2 ads marked') && note.includes('marked ads alone would have read 40.2s past'), note);
+        });
+        check(file + ': the pod end is never moved earlier', () => {
+            // A marked end short of the pod end (cannot happen with whole ads, guarded anyway).
+            const note = block(read(file))(si({ AdDeclaredEndAt: T('03:10.000') }), '', edge);
+            assert.ok(note.includes('tail: 34.5s past declared pod end'), note);
+        });
+        check(file + ': with no pod end the marked-ads end is used, as before', () => {
+            const note = block(read(file))(si({ AdPodEndAt: 0 }), '', edge);
+            assert.ok(note.includes('tail: 34.0s past declared ad end'), note);
+        });
+    }
 }
 
 function realFullTail() {
@@ -4552,9 +5773,11 @@ function relayGuard() {
         assert.ok(src.includes('if (!(status >= 200 && status <= 599))'), 'no status-range check');
         assert.ok(src.includes("nullBodyStatus ? null : (gmResp.responseText || '')"),
             'GM response body not guarded');
-        // This one runs inside the retry catch, so an unguarded throw would reject the shimmed fetch.
-        assert.ok(src.includes('_nullBodyStatus ? null : bodyTextResp'), 'fallback body not guarded');
+        // The retry-failure fallback returns the original response instead of building one, so it
+        // has no Response construction left to guard (ported from rrro0orrr 6264e0f).
+        assert.ok(!src.includes('_nullBodyStatus ? null : bodyTextResp'), 'fallback rebuilds the response again');
     });
+
     for (const f of VAFT.concat(VSN)) {
         check('relay: ' + f + ' drops the body for a null-body status', () => {
             const src = read(f);
@@ -5206,7 +6429,11 @@ asyncChecks.then(() => {
     realMidroll();
     fixtureTool();
     uboResourceParse();
+    realWarn();
+    realRotation();
     realComplete30();
+    realTwoAdPod();
+    tailReferenceEnd();
     minimalRequestsOrder();
     teardownReadAfterReset();
     restoreOriginalMaster();

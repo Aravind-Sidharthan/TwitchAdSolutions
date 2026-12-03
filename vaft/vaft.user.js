@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/Aravind-Sidharthan/TwitchAdSolutions
-// @version      68.5.59.1
+// @version      68.5.66.1
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/Aravind-Sidharthan/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 145;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 152;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -267,11 +267,18 @@
         // itself is visible. Rate-limited because a pod is a burst of requests and each arm only
         // needs to extend the trailing window; placed before the log dedupe below, since the
         // first request of a break is exactly the one that must arm.
-        if (CapturePlaylists && Date.now() - csaiCaptureArmedAt > 5000) {
+        // A page ad (banner, browse-page video) is not a stream break, so it neither arms the
+        // capture nor claims vaft missed an ad.
+        const pageAd = csaiType.startsWith('page ad ');
+        if (!pageAd && CapturePlaylists && Date.now() - csaiCaptureArmedAt > 5000) {
             csaiCaptureArmedAt = Date.now();
             postTwitchWorkerMessage('ArmCapture');
         }
         if (n !== 1 && n % 10 !== 0) { return; }
+        if (pageAd) {
+            console.log('[AD DEBUG] CSAI ' + csaiType + ' (' + transport + ') — a banner or browse-page ad outside the player, not a stream ad break | ' + (c.inBreak + c.noBreak) + ' of this format so far');
+            return;
+        }
         const chan = playerBufferState.channelName ? ' on ' + playerBufferState.channelName : '';
         console.log('[AD DEBUG] CSAI ad request (' + transport + ') — type: ' + csaiType + chan
             + (inBreak ? ' during a detected break' : ' with NO break detected — vaft never saw this ad')
@@ -313,6 +320,20 @@
             const parsed = new URL(raw, document.location.href);
             return CsaiAdHost.test(parsed.hostname.toLowerCase()) ? parsed.href : '';
         } catch { return ''; }
+    }
+    // Which kind of CSAI request this is. bp= alone is not enough: on the directory and following
+    // pages Twitch requests banner and browse-page video ads from the same host
+    // (afmt=DIRECTORY_BANNER, afmt=OUTSTREAM_BROWSE_PAGE_VIDEO), and those carry bp=midroll too.
+    // So every directory visit was logged as a midroll "vaft never saw", and it armed the playlist
+    // capture, which put page-load polls into a capture of a break 35 minutes later. They are page
+    // ads outside the player, told apart by format. No capture shows a player request's afmt, so
+    // this excludes the known page formats rather than requiring a player one.
+    function csaiAdType(csaiUrl) {
+        const afmt = (/[?&]afmt=([A-Za-z0-9_]+)/.exec(csaiUrl) || [])[1] || '';
+        if (/BANNER|OUTSTREAM/i.test(afmt)) {
+            return 'page ad ' + afmt;
+        }
+        return csaiUrl.includes('bp=midroll') ? 'midroll' : csaiUrl.includes('bp=preroll') ? 'preroll' : 'unknown';
     }
     let csaiCaptureArmedAt = 0;// Rate limit for the CSAI capture arm (see countCsaiRequest)
     let vodAdBlockCount = 0;
@@ -463,6 +484,7 @@
                     ${getWasmWorkerJs.toString()}
                     ${getDeclaredAdWindow.toString()}
                     ${getLiveMarkerAdOver.toString()}
+                    ${getHeldAdSegmentUrls.toString()}
                     ${getPlaylistEdgeMs.toString()}
                     ${redactPlaylistForCapture.toString()}
                     ${capturePostPoll.toString()}
@@ -1084,6 +1106,19 @@
             }
         }
         return { over: liveResumeMs > 0 && trailingLive >= minTrailingLive, liveResumeMs: liveResumeMs, trailingLive: trailingLive };
+    }
+    // URLs of every segment not labelled live. A Twitch segment's EXTINF title is `live` or the ad's
+    // creative (`DCM|...`, `Amazon|...`). Twitch can drop the ad's DATERANGE while some of its
+    // segments are still in the window, so they can outlive the marker hasAdTags looks for.
+    function getHeldAdSegmentUrls(textStr) {
+        const lines = textStr.split('\n');
+        const urls = [];
+        for (let i = 0; i < lines.length - 1; i++) {
+            if (lines[i].startsWith('#EXTINF') && !lines[i].includes(',live')) {
+                urls.push(lines[i + 1].trim());
+            }
+        }
+        return urls;
     }
     function getPlaylistEdgeMs(textStr) {
         if (typeof textStr !== 'string') { return 0; }
@@ -1917,12 +1952,8 @@
                 // The held ad segments are still in the playlist the player now gets. Nothing was
                 // stripped on the backup path, so none of them are cached: cache them, and the
                 // fetch hook serves blank video for any the player asks for.
-                const heldLines = textStr.split('\n');
-                for (let hi = 0; hi < heldLines.length - 1; hi++) {
-                    if (heldLines[hi].startsWith('#EXTINF') && !heldLines[hi].includes(',live')) {
-                        AdSegmentCache.set(heldLines[hi + 1].trim(), Date.now());
-                    }
-                }
+                const heldAt = Date.now();
+                for (const u of getHeldAdSegmentUrls(textStr)) { AdSegmentCache.set(u, heldAt); }
                 streamInfo.LiveMarkerCleanPolls++;
                 if (streamInfo.LiveMarkerCleanPolls === 1) {
                     console.log('[AD DEBUG] Playlist marked live after the last ad, ' + adOver.trailingLive + ' live segments behind the held ad block — counting its leftover ad markers as clean (LiveMarkerBreakEnd)');
@@ -2002,9 +2033,14 @@
                 // A media-playlist window can still carry the previous break's stitched-ad
                 // DATERANGE — likely on back-to-back breaks — and summing that into an
                 // unqualified total would overstate exactly the way podLength * 30 did.
+                // Twitch marks a pod's ads one at a time, but the first one already carries the
+                // whole pod's filled length (POD-FILLED-DURATION, read as podSeconds), so while ads
+                // are still unmarked the line leads with that rather than the marked ads alone.
                 const podInfo = declaredAds > 0
-                    ? ' ad(s), ' + declaredSec.toFixed(1) + 's declared'
-                        + (declaredAds !== podLength ? ' (' + declaredAds + ' marked in window)' : '')
+                    ? (declared.podSeconds > 0 && declaredAds < podLength
+                        ? ' ad(s), ' + declared.podSeconds + 's filled (' + declaredAds + ' of ' + podLength + ' marked so far, ' + declaredSec.toFixed(1) + 's)'
+                        : ' ad(s), ' + declaredSec.toFixed(1) + 's declared'
+                            + (declaredAds !== podLength ? ' (' + declaredAds + ' marked in window)' : ''))
                     : ' ad(s), no declared duration';
                 console.log('[AD DEBUG] Ad detected — type: ' + (streamInfo.IsMidroll ? 'midroll' : 'preroll') + ', channel: ' + streamInfo.ChannelName + ', pod: ' + podLength + podInfo + ', signifiers: ' + getMatchedAdSignifiers(textStr).join(', '));
                 postMessage({
@@ -2604,7 +2640,18 @@
             if (!streamInfo.PendingAdEndAt) {
                 streamInfo.PendingAdEndAt = Date.now();
             }
-            streamInfo.CleanPlaylistCount++;
+            // The ad's marker can age out before its last segments do. Such a poll is not clean:
+            // cache them so the fetch hook blanks them, and keep waiting. PendingAdEndAt is set
+            // above, so the 12s slow path still bounds the break if labels ever stop saying live.
+            // rawAdTags: a poll LiveMarkerBreakEnd counted clean holds ad segments by design.
+            const heldAdUrls = rawAdTags ? [] : getHeldAdSegmentUrls(textStr);
+            if (heldAdUrls.length > 0) {
+                const heldAt = Date.now();
+                for (const u of heldAdUrls) { AdSegmentCache.set(u, heldAt); }
+                console.log('[AD DEBUG] Ad marker gone but ' + heldAdUrls.length + ' ad segment(s) still in the playlist — not counted as clean');
+            } else {
+                streamInfo.CleanPlaylistCount++;
+            }
             // Check if the current playlist has live segments — if not, backup stream is dead
             const hasLiveSegments = textStr.includes(',live');
             // Independent slow-path max-wait escalation — ends the visible ad cycle even when
@@ -2648,7 +2695,11 @@
                     // -- and that number is why AdBreakStartedAt cannot be compared against a
                     // declared length, so losing it costs more than the tail itself.
                     const havePod = streamInfo.AdPodEndAt > 0;
-                    const refEnd = havePod ? streamInfo.AdPodEndAt : streamInfo.AdDeclaredEndAt;
+                    // With every pod ad marked, the end of the last one is exact; the pod end
+                    // floors each ad to whole seconds (36 for 30.241s + 6.241s). Take the later.
+                    const podFullyMarked = havePod && (streamInfo.PodLength || 0) > 0 && markedAds >= streamInfo.PodLength;
+                    const refEnd = podFullyMarked ? Math.max(streamInfo.AdPodEndAt, streamInfo.AdDeclaredEndAt)
+                        : havePod ? streamInfo.AdPodEndAt : streamInfo.AdDeclaredEndAt;
                     const endLabel = havePod ? 'declared pod end' : 'declared ad end';
                     // Sign phrased, never printed: a break can genuinely end before the declared
                     // end (Twitch truncating a pod, the no-live-segments escape) and detection can
@@ -2983,6 +3034,16 @@
         if (driftCatchUpInterval) { clearInterval(driftCatchUpInterval); driftCatchUpInterval = null; }
         if (driftCatchUpTimeout) { clearTimeout(driftCatchUpTimeout); driftCatchUpTimeout = null; }
         videoElement.playbackRate = DriftCorrectionRate;
+        // A page script can refuse the rate. FFZ with "Allow the player to speed up" off replaces
+        // playbackRate with a setter that drops anything above 1 and below 1.1 and keeps reporting
+        // the old value, so a custom twitchAdSolutions_driftCorrectionRate such as 1.05 makes every
+        // drift correction a silent no-op (the default 1.1 is accepted). Read back and say so once
+        // per page. Carry on regardless: the timers below are what restore 1.0, and a script that
+        // substituted some other rate must not be left without them.
+        if (videoElement.playbackRate !== DriftCorrectionRate && !startDriftCorrection.loggedRefusal) {
+            startDriftCorrection.loggedRefusal = true;
+            console.log('[AD DEBUG] Drift correction rate ' + DriftCorrectionRate + 'x was not applied (the player reads back ' + videoElement.playbackRate + 'x) — another script controls the speed, e.g. FFZ with "Allow the player to speed up" off, which only accepts 1.1x or more');
+        }
         driftVideoElement = videoElement;
         console.log('[AD DEBUG] Drift correction: catching up at ' + DriftCorrectionRate + 'x');
         driftCatchUpInterval = setInterval(() => {
@@ -3517,6 +3578,91 @@
         }
         return null;
     }
+    // FFZ's audio compressor replaces the player's <video> on every player.load(), and inside the
+    // setSrc it wraps, carrying volume and mute across but not playback intent. So the element our
+    // reload produces can land paused until the 3000ms post-reload resume finds it. (Not the cause in
+    // issue #270: those logs lack FFZ's "Recreating video element" line, so no swap happened.)
+    // FrankerFaceZ/FrankerFaceZ#1855 fixes that on FFZ's side with one
+    // line, autoplay on the replacement when the old element was playing, and is still unmerged, so
+    // this applies the same thing from ours. Gated on FFZ's own _ffz_compressor marker on the element
+    // being replaced: FFZ only swaps elements that carry it, so without the compressor nothing here
+    // runs. autoplay rather than a bare play(): the new element has no source yet when it appears,
+    // and the media load that follows can abort a play() issued that early, while the autoplay
+    // flag is read when data arrives. Cleared once playing, so a later load cannot override a pause.
+    // Main scope only.
+    function armFfzCompressorResume(oldVideo) {
+        if (!oldVideo || !oldVideo._ffz_compressor || oldVideo.paused || oldVideo.ended) {
+            return false;
+        }
+        // The whole window is watched, not just the first swap: on a hard reload FFZ's setSrc wrapper
+        // replaces the element and then Twitch's new media player instance can replace it again, and
+        // autoplay set on the first one would then sit on a detached element. Each newly mounted
+        // element is handled once.
+        const startedAt = Date.now();
+        let lastSeen = oldVideo;
+        const timer = setInterval(() => {
+            try {
+                if (Date.now() - startedAt > 3000 || playerBufferState.userPauseIntent) {
+                    clearInterval(timer);
+                    return;
+                }
+                const cur = getPlayerVideoElement();
+                if (!cur || cur === lastSeen) {
+                    return;
+                }
+                lastSeen = cur;
+                if (!cur.paused || cur.ended) {
+                    return;
+                }
+                cur.autoplay = true;
+                const clearAutoplay = () => { cur.autoplay = false; };
+                cur.addEventListener('playing', clearAutoplay, { once: true });
+                setTimeout(clearAutoplay, 5000);
+                if (cur.readyState >= 2) {
+                    cur.play()?.catch?.(() => {});
+                }
+                console.log('[AD DEBUG] FFZ audio compressor replaced the player element on reload — set it to resume, as the old one was playing');
+            } catch {
+                clearInterval(timer);
+            }
+        }, 100);
+        return true;
+    }
+    // Reload-log diagnostics. Issue #270 took two rounds to establish that FFZ was still running in
+    // a log labelled "FFZ Off", and a third to establish its audio compressor had not been involved,
+    // so the reload line now states both. window.ffz is FFZ's own instance (src/main.ts) and stays
+    // in the page after the extension is switched off until the tab reloads, which is exactly the
+    // case worth reporting. Main scope only; neither may throw into the reload.
+    function describeFfzForLog(video) {
+        try {
+            if (typeof window === 'undefined' || !window.ffz) {
+                return '';
+            }
+            return ' (FFZ loaded, audio compressor ' + (video ? (video._ffz_compressor ? 'on' : 'off') : 'unknown') + ')';
+        } catch {
+            return '';
+        }
+    }
+    // Why a reloaded element landed paused, for the 3000ms resume's log line: a replaced element
+    // points at whatever swapped it, Twitch's player reporting paused means Twitch chose to, and a
+    // muted element that still has no data points at the load rather than at playback.
+    function describePausedLanding(video, preReloadVideo) {
+        try {
+            let twitchState = 'unknown';
+            try {
+                const twitchPlayer = getPlayerAndState()?.player;
+                if (twitchPlayer && typeof twitchPlayer.isPaused === 'function') {
+                    twitchState = twitchPlayer.isPaused() ? 'paused' : 'playing';
+                }
+            } catch {}
+            return ' (' + (preReloadVideo ? (video === preReloadVideo ? 'same element' : 'new element') : 'pre-reload element unknown')
+                + ', readyState ' + video.readyState
+                + ', ' + (video.muted ? 'muted' : 'unmuted')
+                + ', Twitch player reports ' + twitchState + ')';
+        } catch {
+            return '';
+        }
+    }
     // Ad aria-label on the <video> itself, or a hidden sibling it points at through
     // aria-labelledby — how Twitch labels the side/chat ad players that are not served from the
     // Amazon ad CDN (mirrors TTV-AB 24.0.0 / GosuDRM/TTV-AB#93: "a different video host or a
@@ -3902,7 +4048,11 @@
             if (reloadKind === 'early' && iosSoftReload) {
                 console.log('[AD DEBUG] iOS/iPadOS: downgrading hard reload to soft — keeps media element user-gesture-blessed (avoids black-screen + play-icon stall); access-token refresh is retained, so Source quality can still be restored. Opt-out: twitchAdSolutions_iosSoftReload=false');
             }
-            console.log('[AD DEBUG] Reloading Twitch player' + (hardReload ? ' (hard)' : ' (soft)'));
+            // The element being reloaded, for the FFZ note below, the compressor watch before setSrc and
+            // the 3000ms resume's new-or-same-element report.
+            let preReloadVideo = null;
+            try { preReloadVideo = getPlayerVideoElement(); } catch {}
+            console.log('[AD DEBUG] Reloading Twitch player' + (hardReload ? ' (hard)' : ' (soft)') + describeFfzForLog(preReloadVideo));
             // Pre-mute through hard reload to hide the MediaSource-teardown audio click.
             // New MSE initialization crosses a discontinuity boundary that produces an
             // audible pop on first frames. Restored on `canplay` (audio decodable) with a
@@ -4026,6 +4176,9 @@
             if (hardReload || refreshToken) {
                 playerBufferState.weJustPaused = Date.now();
             }
+            // Before setSrc: FFZ swaps the element inside it. See armFfzCompressorResume.
+            // Guarded: nothing here may stop the reload itself.
+            try { armFfzCompressorResume(preReloadVideo); } catch {}
             playerState.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: refreshToken });
             postTwitchWorkerMessage('TriggeredPlayerReload');
             player.play()?.catch?.(() => {});
@@ -4081,8 +4234,8 @@
                         // pause Twitch dispatches during setSrc does not read as the user's.
                         if (postReloadVideo && postReloadVideo.paused && !postReloadVideo.ended
                             && !playerBufferState.userPauseIntent) {
-                            console.log('[AD DEBUG] Post-reload resume — element landed paused after reload');
-                            postReloadVideo.play()?.catch?.((err) => console.log('[AD DEBUG] Post-reload resume play() rejected: ' + (err?.name || err)));
+                            console.log('[AD DEBUG] Post-reload resume — element landed paused after reload' + describePausedLanding(postReloadVideo, preReloadVideo));
+                            postReloadVideo.play()?.then?.(() => console.log('[AD DEBUG] Post-reload resume play() resolved — playing'), (err) => console.log('[AD DEBUG] Post-reload resume play() rejected: ' + (err?.name || err)));
                         }
                         // Correct live drift after reload.
                         // For hard reload with large drift (>5s), hard-seek to live edge to flush
@@ -4271,7 +4424,7 @@
                 }
                 const csaiUrl = csaiAdRequestUrl(requestUrl);
                 if (csaiUrl) {
-                    const csaiType = csaiUrl.includes('bp=midroll') ? 'midroll' : csaiUrl.includes('bp=preroll') ? 'preroll' : 'unknown';
+                    const csaiType = csaiAdType(csaiUrl);
                     countCsaiRequest(csaiType, 'fetch');
                 }
             }
@@ -4386,23 +4539,64 @@
                 'persistenceEnabled',// Mini Player
             ];
             const cachedValues = new Map();
+            // What real storage held for each key when this tab last synced it. getItem serves the
+            // cache, and only setItem used to update it, so a same-tab write that goes around
+            // setItem was invisible: FFZ's scroll-wheel volume saves with `localStorage.volume = x`,
+            // a property assignment, so our reload read the stale cached volume, Twitch's new player
+            // restored it, and the 3000ms restore then wrote it back over FFZ's value. Real storage
+            // differing from this snapshot means such a write happened, and getItem adopts it. Other
+            // tabs also change shared storage, but they fire a `storage` event here, which updates the
+            // snapshot without adopting, so this tab stays isolated from them exactly as before.
+            const syncedRealValues = new Map();
+            const loggedBypassKeys = new Set();// once per key per page: confirms the bypass in a field log
             for (let i = 0; i < keysToCache.length; i++) {
-                cachedValues.set(keysToCache[i], localStorage.getItem(keysToCache[i]));
+                const initial = localStorage.getItem(keysToCache[i]);
+                cachedValues.set(keysToCache[i], initial);
+                syncedRealValues.set(keysToCache[i], initial);
             }
             const realSetItem = localStorage.setItem;
+            const realGetItem = localStorage.getItem;
             localStorage.setItem = maskAsNative(function(key, value) {
                 if (cachedValues.has(key)) {
                     cachedValues.set(key, value);
                 }
                 realSetItem.apply(this, arguments);
+                if (syncedRealValues.has(key)) {
+                    try { syncedRealValues.set(key, realGetItem.call(this, key)); } catch {}
+                }
             }, 'setItem');
-            const realGetItem = localStorage.getItem;
             localStorage.getItem = maskAsNative(function(key) {
                 if (cachedValues.has(key)) {
+                    try {
+                        const real = realGetItem.call(this, key);
+                        if (real !== syncedRealValues.get(key)) {
+                            syncedRealValues.set(key, real);
+                            cachedValues.set(key, real);
+                            if (!loggedBypassKeys.has(key)) {
+                                loggedBypassKeys.add(key);
+                                console.log('[AD DEBUG] Player setting "' + key + '" was changed without setItem (e.g. FFZ scroll-wheel volume) — using the new value');
+                            }
+                        }
+                    } catch {}
                     return cachedValues.get(key);
                 }
                 return realGetItem.apply(this, arguments);
             }, 'getItem');
+            window.addEventListener('storage', (e) => {
+                try {
+                    if (e.storageArea && e.storageArea !== localStorage) {
+                        return;
+                    }
+                    if (e.key === null) {
+                        // clear() in another tab: re-snapshot everything, still without adopting.
+                        for (const k of syncedRealValues.keys()) {
+                            syncedRealValues.set(k, realGetItem.call(localStorage, k));
+                        }
+                    } else if (syncedRealValues.has(e.key)) {
+                        syncedRealValues.set(e.key, e.newValue);
+                    }
+                } catch {}
+            });
             if (localStorage.getItem === realGetItem) {
                 // These hooks are useful to preserve player state on player reload
                 // Firefox doesn't allow hooking of localStorage functions but chrome does
@@ -4525,7 +4719,7 @@
     XMLHttpRequest.prototype.open = maskAsNative(function(method, url) {
         const csaiUrl = csaiAdRequestUrl(url);
         if (csaiUrl) {
-            const csaiType = csaiUrl.includes('bp=midroll') ? 'midroll' : csaiUrl.includes('bp=preroll') ? 'preroll' : 'unknown';
+            const csaiType = csaiAdType(csaiUrl);
             countCsaiRequest(csaiType, 'xhr');
         }
         // Also after the counter. `arguments` is unlinked from the named params under 'use strict',
@@ -4550,11 +4744,47 @@
     // Assemble the captured polls into the shape tests/fixtures/*.json uses. The `expect` values
     // are what this run actually did, not what it should have done — review them before committing
     // a fixture, or a bug gets locked in as the expectation.
+    // A capture can hold more than one run of polls. The trailing window can be armed again long
+    // after the last one closed, and the variant URL can go quiet mid-break. A fixture that spans
+    // such a gap presents polls minutes apart as consecutive, which is exactly the premise a
+    // fixture must not lock in (one capture spanned 35 minutes). So the polls are split wherever two
+    // are more than 10s apart, the same threshold as tools/fixture-from-polls.js --break, and the
+    // last run holding an ad-laden poll is kept; with none (a CSAI-armed capture), the last run.
+    // Main scope only.
+    function pickCaptureRun(cap) {
+        const runs = [];
+        let run = [];
+        for (let i = 0; i < cap.length; i++) {
+            const prev = cap[i - 1];
+            if (prev && Number.isFinite(prev.at) && Number.isFinite(cap[i].at) && cap[i].at - prev.at > 10000) {
+                runs.push(run);
+                run = [];
+            }
+            run.push(cap[i]);
+        }
+        if (run.length) {
+            runs.push(run);
+        }
+        let kept = runs.length ? runs[runs.length - 1] : [];
+        for (let r = runs.length - 1; r >= 0; r--) {
+            if (runs[r].some((c) => c.rawHasAds)) {
+                kept = runs[r];
+                break;
+            }
+        }
+        return { kept: kept, dropped: cap.length - kept.length, runs: runs.length };
+    }
     window.tasCaptureFixture = () => {
-        const cap = window.__tasCapture || [];
-        if (!cap.length) {
+        const all = window.__tasCapture || [];
+        if (!all.length) {
             console.log('[AD DEBUG] Nothing captured. Set localStorage.twitchAdSolutions_capturePlaylists = "true" and reload, then watch an ad break.');
             return null;
+        }
+        // Only the contiguous run around the break: see pickCaptureRun.
+        const picked = pickCaptureRun(all);
+        const cap = picked.kept;
+        if (picked.dropped > 0) {
+            console.log('[AD DEBUG] Capture held ' + picked.runs + ' separate runs of polls (gaps over 10s) — the fixture keeps the ' + cap.length + ' polls of ' + (cap.some((c) => c.rawHasAds) ? 'the run with the ad break' : 'the last run') + ' and leaves out ' + picked.dropped);
         }
         const withAds = cap.filter((c) => c.rawHasAds);
         return {
